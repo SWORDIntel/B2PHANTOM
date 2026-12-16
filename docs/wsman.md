@@ -1,19 +1,21 @@
 # WSMAN, or: talking to a BMC that only read half the manual
 
-iDRAC7 fw 2.65 is a strange little computer. It has Redfish, but no Redfish
-license endpoint. It has SSH, but refuses it while the box is on Express. It
-has WSMAN — and WSMAN answers no matter what licence you are on. That is why
-`idrac7-wsman.py` exists.
+The tested iDRAC7 fw 2.65 systems expose the relevant license methods through
+WSMAN, with no equivalent Redfish license endpoint observed. The reported
+SSH failures also occurred after an Enterprise license import; they are not
+evidence that the license tier determines SSH availability. That is the
+context in which `idrac7-wsman.py` was developed.
 
 Every method signature here was found by sending a plausible request and
 reading the iDRAC's own complaint (`Missing required parameter X`) until it
-stopped complaining. No PDF was consulted. The firmware is the spec.
+stopped complaining. Those observations describe the tested firmware; they
+are not a guarantee that other firmware versions accept the same inputs.
 
 ## The commands
 
 | Command | What it does |
 | --- | --- |
-| `check` | reads Redfish `SKU`; with `--license` also prints the tag the XML binds, and exits `2` while they disagree |
+| `check` | reads Redfish `SKU`; with `--license` requires one valid tag binding, and exits `2` while the device tag disagrees |
 | `import` | `DCIM_LicenseManagementService.ImportLicense`, base64, `ImportOptions=1`; `LIC900` = done, `LIC008` = tag not latched yet |
 | `export-license` | writes the installed licence back out by `--entitlement-id` — proof the import actually stuck |
 | `export-config` | LCC `ExportSystemConfiguration` to an NFS/CIFS share |
@@ -22,28 +24,36 @@ stopped complaining. No PDF was consulted. The firmware is the spec.
 
 NFS is `--share-type nfs` (the default); CIFS is `--share-type cifs`. Both
 take `--share-ip`, `--share-path` (the export path exactly, no trailing
-slash), and `--file-name`. Everything else is TLS and credentials.
+slash), and `--file-name`. An export can only return verified success when
+`--verify-path` explicitly names the local exported file on the actual
+mapping of that remote share, including its filename.
 
 ## TLS: the certificate from 2011
 
-The factory iDRAC7 certificate is:
+The factory certificate recorded on the test system was:
 
 - self-signed,
 - expired (valid 2011-06-07 → 2021-06-04),
 - **RSA-1024**, which OpenSSL 3 refuses outright.
 
-So plain verification cannot work on a stock box, and `--cacert` cannot save
-you either — the failure is `EE certificate key too weak` before the chain is
-even considered. Disabling verification (`curl -sk`) throws away the only
-identity check available, which is how you end up writing a service tag to
-somebody else's server.
+That certificate fails normal verification on the tested OpenSSL 3 setup;
+adding it as a CA does not repair its weak key or validity period. This is
+not a claim about every controller's current certificate. Disabling
+verification (`curl -sk`) would send BMC credentials to an unauthenticated
+peer. The client instead defaults to certificate verification, or accepts an
+explicitly configured public-key pin.
 
-The answer is pinning the public key. curl enforces `--pinnedpubkey`
-*independently* of `-k`, so the pin — not the chain — becomes the trust
-anchor:
+curl enforces `--pinnedpubkey` even when chain verification is disabled.
+With a pin alone, that key becomes the trust anchor. With a pin and
+`--cacert`, both checks remain enabled. `--trust-cert` adopts the peer's key,
+saves it when `--pin-file` is present, and immediately runs the authenticated
+command. There is no review pause after printing the fingerprint. Establish
+identity before invoking that option; use `--pin-cert` for a certificate
+already obtained and checked independently. A mismatch later requires
+investigation before replacement.
 
 ```bash
-# first contact: print the fingerprint, remember the pin
+# adopt/use a key only after independently establishing the peer's identity
 scripts/idrac7-wsman.py check --host 169.254.0.1 --user root \
     --trust-cert --pin-file config/idrac7.pin
 
@@ -54,7 +64,7 @@ scripts/idrac7-wsman.py check --host 169.254.0.1 --user root \
 
 | Flag | What it trusts |
 | --- | --- |
-| *(nothing)* | the system CA store, i.e. it fails on a factory cert |
+| *(nothing)* | the system CA store; the recorded weak, expired certificate fails |
 | `--pinned-pubkey sha256//…` | exactly that key |
 | `--pin-cert cert.pem` | the key in a certificate you already hold |
 | `--pin-file FILE` | the key recorded in FILE (written by `--trust-cert`) |
@@ -63,8 +73,15 @@ scripts/idrac7-wsman.py check --host 169.254.0.1 --user root \
 
 The shell side follows the same policy through `idrac_curl()` in
 `scripts/common.sh`, driven by `IDRAC_TLS_PIN` (a `sha256//…` literal or a
-file), `IDRAC_TLS_CACERT`, and `IDRAC_TLS_INSECURE`. A broken pin fails the
-healthcheck gate; it never degrades to "no pin, carry on".
+file), `IDRAC_TLS_CACERT`, and `IDRAC_TLS_INSECURE`. The Python client also
+resolves a pin file supplied through `IDRAC_TLS_PIN`; it does not pass its
+pathname to curl as if it were a hash. Malformed trust material, certificate
+verification errors and pin mismatches stop the affected check.
+
+The compatibility `import-license.py` wrapper preserves explicit CLI and
+environment trust settings. When none selects a trust policy, it can use an
+existing `config/pins/<host>.pin`. If that file is absent, normal certificate
+verification remains enabled. No missing-file path adds `--insecure`.
 
 Pins are per-device. A pin captured from one BMC will — correctly — refuse a
 different one with `rc=90`:
@@ -77,8 +94,9 @@ That is the feature working. Two BMCs on one LAN are two pins.
 
 ## Credentials: keep them out of `ps`
 
-`--password` still works and prints a warning, because `/proc/<pid>/cmdline`
-is world-readable. The better paths:
+`--password` still works and prints a warning: process arguments can be
+visible to other local users, subject to the host's process-access policy.
+The other input paths are:
 
 | Source | Use |
 | --- | --- |
@@ -93,9 +111,16 @@ argument:
 curl -sS --proto '=https' -K - …   # "user = \"root:calvin\"" on stdin
 ```
 
-Verified the boring way: ten `/proc/<curl-pid>/cmdline` samples during a live
-export, zero hits for the password. `--proto =https` also stops a redirect
-from downgrading the connection.
+The earlier hardware investigation reported ten
+`/proc/<curl-pid>/cmdline` samples during an export with zero password hits.
+The current offline tests inspect the constructed arguments and stdin
+without opening a connection. `--proto =https` limits the transfer protocol
+to HTTPS.
+
+License parsing uses the Dell licensing namespace rather than a literal
+`lns` prefix. A missing, ambiguous or invalid ServiceTag binding is a usage
+error; it cannot erase an explicit `--tag` constraint. XML request values
+are serialized with escaping, and the XML parser rejects DTD declarations.
 
 ## Exports are asynchronous, and `4096` is not a receipt
 
@@ -123,21 +148,30 @@ JID_951008542095: Failed 100% - Unable to copy the Server Configuration Profile 
 Terminal states: `Completed` is success; `Failed`, `Completed with Errors`,
 `Rejected`, `Cancelled`, `Killed` are not. Anything else keeps polling.
 
-Then the file check, because a completed job is still only the iDRAC's word:
-the export commands stat every candidate path *before* submitting the job and
-require a **different size or mtime** afterwards — no clock comparison, so a
-BMC with a wrong clock cannot fake freshness — plus ≥512 bytes and an XML
-head. The file lands, or the exit code says why.
+Then the local file check: the export commands snapshot the explicitly
+mapped candidate paths before submitting the job and require a new or
+changed file afterwards. They parse the complete XML and check the expected
+configuration form: a `SystemConfiguration` profile for an SCP export, or
+the expected `CIM` structure for a factory export. A truncated document or
+an arbitrary XML root is not accepted as a backup.
+
+The local file is supplied with `--verify-path`; `--share-path` alone is
+not evidence that a same-named local directory is the remote share. These
+checks establish job completion and basic artifact integrity. They do not
+validate the full vendor schema, authenticate the exported device identity,
+or demonstrate that the document can be restored.
 
 | Exit | Meaning |
 | --- | --- |
-| `0` | verified: job completed **and** the file is on the share |
-| `2` | still running, not inspectable from here, or tag not latched |
-| `3` | job failed, or no usable file |
+| `0` | export job completed and the explicitly mapped file passed the freshness, XML and structure checks |
+| `2` | unverified queue-only result, still running, not inspectable from here, or tag not latched |
+| `3` | operation failed, including an unusable export artifact |
 | `4` | usage / configuration error |
 
-`--no-wait` restores the old queue-and-forget behaviour and prints
-`export NOT verified`, which is at least honest.
+`--no-wait` queues the export, prints `export NOT verified`, and returns `2`.
+Scripts that previously treated its exit `0` as a completed backup must
+handle this change. CLI usage errors return `4`, including a missing license
+argument where required.
 
 `job-status --job JID_…` reads any job later, including ones queued by
 something else:
@@ -147,13 +181,12 @@ scripts/idrac7-wsman.py job-status --host 169.254.0.1 --user root \
     --job JID_941383795641 --pin-file config/idrac7.pin
 ```
 
-## Proving the happy path without a cooperating BMC
+## Earlier replay observations
 
-The box that motivated all this is still on Express, so a real export cannot
-succeed yet ([why](troubleshooting.md#sys045-the-export-that-wasnt)). Rather
-than ship an unexercised `exit 0`, the client was run against a mock endpoint
-that replays the exact XML captured from fw 2.65 — real TLS, real pin, real
-curl, real parsing:
+The original investigation reported an Express controller awaiting POST
+([context](troubleshooting.md#sys045-the-export-that-wasnt)) and a client run
+against a mock endpoint replaying XML captured from fw 2.65. The recorded
+output predates the stricter export verification added by the audit fixes:
 
 ```
 ExportSystemConfiguration: ReturnValue=4096 []
@@ -163,9 +196,19 @@ job JID_MOCK01 queued - waiting up to 60s
 verified          : /tmp/mockshare/mock.xml (722 bytes, …)     exit=0
 ```
 
-The failure branches were exercised the same way: file never appears (`3`),
-share not mounted here (`2`), plus live `rc=60`, `rc=90`, and a real
-`SYS045` from the hardware.
+The original report also records missing-file (`3`) and inaccessible-share
+(`2`) replay branches, plus live `rc=60`, `rc=90` and `SYS045` observations.
+Those earlier runs were not repeated during the audit fixes.
+
+## Current offline regression tests
+
+Run `python3 -m unittest discover -s tests -v` from the repository root.
+The client tests use synthetic XML and blocked or substituted transport
+entry points to check trust-policy precedence, pin-file handling, exact
+license bindings, XML serialization, export structure and CLI status codes.
+They do not authenticate to a BMC or establish firmware compatibility. See
+[the remediation record](audit-remediation-2026-12-16.md) for the executed
+checks and remaining prerequisites.
 
 ## Method notes, for the next person
 

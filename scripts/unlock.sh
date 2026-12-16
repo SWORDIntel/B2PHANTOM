@@ -13,7 +13,7 @@
 #   sudo ./scripts/unlock.sh [--dry-run] [--yes] [--force] [--skip-idrac-reset]
 #
 #   --dry-run            show the plan, write nothing
-#   --yes                do not prompt (implies reboot policy from config)
+#   --yes                do not prompt for the tag write
 #   --force              proceed even if healthcheck reports failures
 #   --skip-idrac-reset   leave the management controller alone
 set -euo pipefail
@@ -78,11 +78,21 @@ if [[ -n "$LTAG" && "$LTAG" != "$WANT_TAG" && "${STRICT_TAG_MATCH:-yes}" == "yes
        the iDRAC rejects a license whose ServiceTag is not the host tag"
 fi
 
+# Dry run ends before backups, firmware writes, resets, or post-write checks.
+if [[ "$DRY_RUN" -eq 1 ]]; then
+	info "dry run: would preserve the current tag and request $CUR_TAG -> $WANT_TAG"
+	if [[ "$SKIP_RESET" -eq 0 && "${IDRAC_RESET:-none}" != none && -n "$IPMITOOL" ]]; then
+		info "dry run: would request an iDRAC $IDRAC_RESET reset after a verified write"
+	fi
+	ok "dry run complete; firmware and state files were not changed"
+	exit 0
+fi
+
 #
 # 1. Backup
 #
 step "1. Backing up the original tag"
-BACKUP_FILE="$(backup_tag)" || warn "backup failed - continuing"
+BACKUP_FILE="$(backup_tag)" || die "backup failed; refusing to change firmware"
 [[ -n "${BACKUP_FILE:-}" ]] && info "restore later with: sudo ./svctag set $(sed -n 's/^original_service_tag=//p' "$BACKUP_FILE")"
 
 #
@@ -93,14 +103,12 @@ if [[ "$CUR_TAG" == "$WANT_TAG" ]]; then
 	ok "NVRAM already reads $WANT_TAG - skipping the write"
 else
 	info "will write $CUR_TAG -> $WANT_TAG"
-	if [[ "$DRY_RUN" -eq 1 ]]; then
-		warn "dry run: not writing"
-	else
-		confirm "Write $WANT_TAG to motherboard NVRAM?" || die "aborted by user"
-		LIBSMBIOS_C_SO="$LIBSMBIOS_SO" "$TAGTOOL" set "$WANT_TAG" \
-			|| die "firmware rejected the tag write"
-		ok "NVRAM now reads $(tagtool_get)"
-	fi
+	confirm "Write $WANT_TAG to motherboard NVRAM?" || die "aborted by user"
+	LIBSMBIOS_C_SO="$LIBSMBIOS_SO" "$TAGTOOL" set "$WANT_TAG" \
+		|| die "tag write or readback verification failed; check the final state before retrying"
+	WRITTEN_TAG="$(tagtool_get)" || die "cannot read NVRAM after the write"
+	[[ "$WRITTEN_TAG" == "$WANT_TAG" ]] || die "NVRAM readback does not match the target"
+	ok "NVRAM now reads $WRITTEN_TAG"
 fi
 
 #
@@ -111,8 +119,6 @@ if [[ "$SKIP_RESET" -eq 1 || "${IDRAC_RESET:-none}" == "none" ]]; then
 	warn "skipped by request/config"
 elif [[ -z "${IPMITOOL:-}" ]]; then
 	warn "ipmitool not available - reset skipped"
-elif [[ "$DRY_RUN" -eq 1 ]]; then
-	warn "dry run: would issue 'ipmitool mc reset ${IDRAC_RESET}'"
 else
 	if ipmi mc reset "$IDRAC_RESET" >/dev/null 2>&1; then
 		ok "iDRAC $IDRAC_RESET reset issued"
@@ -122,7 +128,9 @@ else
 			(( waited >= IDRAC_RESET_WAIT )) && { warn "BMC did not answer in time"; break; }
 			sleep 10; waited=$((waited + 10))
 		done
-		[[ "$(idrac_info || true)" == *"Device Available"* ]] && ok "BMC answering again (${waited}s)"
+		if [[ "$(idrac_info || true)" == *"Device Available"* ]]; then
+			ok "BMC answering again (${waited}s)"
+		fi
 	else
 		warn "ipmitool reset failed - continuing"
 	fi
@@ -166,10 +174,9 @@ $(printf '%.0s-' {1..66})
 REMAINING STEPS (manual, in this order)
 $(printf '%.0s-' {1..66})
 
-1. Reboot the host so the iDRAC re-latches $WANT_TAG.
-   A warm reboot usually does it. If the iDRAC still shows the old tag,
-   power the box off and pull the power cords for ~30s (drop the standby
-   rail) - that always clears the cached tag.
+1. Schedule a host reboot, then verify the iDRAC reports $WANT_TAG.
+   If it still reports a different value, inspect the diagnostic log and
+   follow the documented recovery procedure for this server.
 
 2. Import the license in the iDRAC web UI:
 
@@ -187,10 +194,8 @@ $(printf '%.0s-' {1..66})
 
      ssh $IDRAC_USER@$IDRAC_HOST racadm license view
 
-   SSH command line is refused while the box is on Express, so that
-   command working at all is itself the confirmation. Redfish on iDRAC7
-   firmware 2.65 exposes no license endpoint, so there is no reliable
-   API-only check to script here.
+   Inspect the returned license state; SSH connectivity alone does not
+   establish that the intended license was installed.
 
 Original tag backup: ${BACKUP_FILE:-<none>}
 Restore at any time:  sudo ./svctag set $CUR_TAG

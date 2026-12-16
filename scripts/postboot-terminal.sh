@@ -1,30 +1,18 @@
 #!/usr/bin/env bash
-# postboot-terminal.sh - wait for a usable X display, then pop the postboot
-# terminal. Fixes the race where graphical-session.target fires before the
-# display exists (observed live: xterm died with "DISPLAY is not set").
-#
-# If no display appears within 10 minutes, the check runs headless instead -
-# the import still happens, results land in logs/, nothing is lost.
-set -u
+# Optional manual presentation of postboot-check.sh. The installed service
+# runs the check directly, so terminal/display availability cannot block it.
+# Use only the caller's display session; never guess another user's X socket.
+set -euo pipefail
 
 POSTBOOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/postboot-check.sh"
-DEADLINE=$(( $(date +%s) + 600 ))
 
-while :; do
-	if [[ -n "${DISPLAY:-}" ]] && [[ -S "/tmp/.X11-unix/${DISPLAY#:}" ]]; then
-		break
+if [[ -n "${DISPLAY:-}" || -n "${WAYLAND_DISPLAY:-}" ]]; then
+	if command -v konsole >/dev/null 2>&1; then
+		exec konsole --separate -e "$POSTBOOT" --interactive "$@"
+	elif [[ -n "${DISPLAY:-}" ]] && command -v xterm >/dev/null 2>&1; then
+		exec xterm -T "B2PHANTOM Postboot" -e "$POSTBOOT" --interactive "$@"
 	fi
-	sock="$(ls /tmp/.X11-unix/X* 2>/dev/null | head -1)"
-	if [[ -n "$sock" ]]; then
-		export DISPLAY=":${sock##*X}"
-		break
-	fi
-	if [[ "$(date +%s)" -ge "$DEADLINE" ]]; then
-		echo "postboot-terminal: no display after 10 min - running headless" >&2
-		exec "$POSTBOOT" --as-service
-	fi
-	sleep 5
-done
+fi
 
-export XAUTHORITY="${XAUTHORITY:-$HOME/.Xauthority}"
-exec xterm -T "B2PHANTOM Postboot" -e "$POSTBOOT" --interactive --as-service
+echo "postboot-terminal: no terminal for this display; running headless" >&2
+exec "$POSTBOOT" "$@"

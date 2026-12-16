@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# healthcheck.sh - verify every precondition before touching NVRAM.
+# healthcheck.sh - inspect prerequisites before touching NVRAM.
 #
 # Read-only. Nothing here changes firmware, resets the iDRAC, or writes
-# files outside logs/. Exit 0 = safe to run unlock.sh.
+# files. Exit 0 = the checks below passed; this is not a hardware guarantee.
 #
 # Usage: sudo ./scripts/healthcheck.sh [-q]
-#   -q   quiet: only print failures and the verdict
+#   -q   omit section headings
 set -euo pipefail
 
 # shellcheck source=./common.sh
@@ -40,7 +40,7 @@ else
        cp config/idrac7.conf.example config/idrac7.conf && chmod 600 config/idrac7.conf"
 fi
 
-load_config || true
+load_config
 resolve_ipmitool
 
 step_q "2. Build artifacts"
@@ -132,7 +132,10 @@ else
 fi
 
 if command -v curl >/dev/null 2>&1 && [[ -n "${IDRAC_PASS:-}" ]]; then
-	idrac_pin          # a broken IDRAC_TLS_PIN must fail the gate, not a subshell
+	idrac_pin          # broken configured trust must fail outside a subshell
+	if [[ -n "${IDRAC_TLS_CACERT:-}" && ! -r "$IDRAC_TLS_CACERT" ]]; then
+		die "IDRAC_TLS_CACERT=$IDRAC_TLS_CACERT is not readable"
+	fi
 	rc=0
 	code="$(idrac_curl -o /dev/null -w '%{http_code}' --max-time 10 \
 		"https://$IDRAC_HOST/redfish/v1/" 2>/dev/null)" || rc=$?
@@ -143,9 +146,9 @@ if command -v curl >/dev/null 2>&1 && [[ -n "${IDRAC_PASS:-}" ]]; then
 			000) check_warn "iDRAC web auth" "no answer on https://$IDRAC_HOST" ;;
 			*)   check_warn "iDRAC web auth" "HTTP $code" ;;
 		   esac ;;
-		90) check_warn "iDRAC web auth" "pinned key mismatch (IDRAC_TLS_PIN)" ;;
+		90) check_fail "iDRAC web auth" "pinned key mismatch (IDRAC_TLS_PIN)" ;;
 		60|77|83|35)
-			check_warn "iDRAC web auth" \
+			check_fail "iDRAC web auth" \
 				"TLS not verified (curl rc=$rc) - set IDRAC_TLS_PIN (see README)" ;;
 		7|28) check_warn "iDRAC web auth" "no answer on https://$IDRAC_HOST" ;;
 		*) check_warn "iDRAC web auth" "curl rc=$rc" ;;
@@ -161,13 +164,13 @@ if [[ -f "$LICENSE_XML" ]]; then
 	if [[ -n "$LTAG" ]]; then
 		check_pass "license tag" "$LTAG"
 	else
-		check_fail "license tag" "no <lns:ServiceTag> in the XML"
+		check_fail "license tag" "expected one valid ServiceTag in the Dell licensing namespace"
 	fi
-	# The signature lives in the dsig namespace, not lns:.
-	if grep -q 'dsig:Signature' "$LICENSE_XML" 2>/dev/null; then
-		check_pass "license signature" "signature block present"
+	# Check the XML Signature namespace independently of its prefix.
+	if license_signature_present; then
+		check_pass "signature element" "block present; cryptographic validity not checked"
 	else
-		check_fail "license signature" "XML is unsigned - iDRAC will reject it"
+		check_fail "signature element" "expected signature marker missing; inspect the XML"
 	fi
 	if grep -qi 'Enterpri' "$LICENSE_XML" 2>/dev/null; then
 		check_pass "license edition" "Enterprise features listed"
@@ -198,7 +201,7 @@ fi
 say ""
 say "$(printf '%.0s-' {1..52})"
 if [[ "$CHECKS_FAILED" -eq 0 ]]; then
-	ok "verdict: $CHECKS_RUN checks, 0 failures - safe to run unlock.sh"
+	ok "verdict: $CHECKS_RUN checks, 0 failures - prerequisite checks passed"
 	exit 0
 fi
 fail "verdict: $CHECKS_FAILED of $CHECKS_RUN checks failed: ${FAILED_NAMES[*]}"

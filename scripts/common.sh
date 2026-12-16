@@ -63,6 +63,12 @@ load_config() {
          chmod 600 config/idrac7.conf"
 	fi
 
+	# Preserve the exact config when invoked later from a service or via sudo.
+	local conf_dir
+	conf_dir="$(cd -- "$(dirname -- "$f")" && pwd)" || die "cannot resolve config directory"
+	IDRAC7_CONF="$conf_dir/$(basename -- "$f")"
+	f="$IDRAC7_CONF"
+
 	# Defaults first so the config can override selectively. These globals are
 	# consumed by the scripts that source this file, not here.
 	# shellcheck disable=SC2034
@@ -71,13 +77,11 @@ load_config() {
 	IDRAC_HOST="169.254.0.1"
 	IDRAC_USER="root"
 	IDRAC_PASS=""
-	IDRAC_NIC_MODE="dedicated"
 	IDRAC_TLS_CACERT=""
 	IDRAC_TLS_PIN=""
 	IDRAC_TLS_INSECURE="no"
 	IPMITOOL=""
 	IPMI_EXTRA_ARGS=""
-	REBOOT_AFTER="ask"
 	IDRAC_RESET="cold"
 	IDRAC_RESET_WAIT="240"
 	BACKUP_DIR="backups"
@@ -104,7 +108,8 @@ load_config() {
 		IDRAC_TLS_CACERT="$ROOT_DIR/$IDRAC_TLS_CACERT"
 	fi
 
-	mkdir -p "$BACKUP_DIR" "$LOG_DIR"
+	# Loading configuration is read-only. Each writer prepares only its own state.
+	return 0
 }
 
 # Auto-detect ipmitool unless pinned in config.
@@ -122,8 +127,11 @@ resolve_ipmitool() {
 # Run ipmitool with the configured transport.
 ipmi() {
 	[[ -n "${IPMITOOL:-}" ]] || return 127
-	# shellcheck disable=SC2086
-	"$IPMITOOL" ${IPMI_EXTRA_ARGS:-} "$@"
+	local -a extra=()
+	# Preserve the documented whitespace-separated syntax without pathname
+	# expansion or eval. Arguments containing spaces belong in dedicated options.
+	read -r -a extra <<<"${IPMI_EXTRA_ARGS:-}"
+	"$IPMITOOL" "${extra[@]}" "$@"
 }
 
 # ------------------------------------------------------------- iDRAC net ----
@@ -135,6 +143,8 @@ _curl_esc() {
 	local s=$1
 	s=${s//\\/\\\\}
 	s=${s//\"/\\\"}
+	s=${s//$'\n'/\\n}
+	s=${s//$'\r'/\\r}
 	printf '%s' "$s"
 }
 
@@ -183,7 +193,7 @@ idrac_curl() {
 # write, so what it reports is what the setter will act on).
 tagtool_get() {
 	[[ -x "$TAGTOOL" ]] || die "svctag binary missing - run ./scripts/build.sh"
-	LIBSMBIOS_C_SO="$LIBSMBIOS_SO" "$TAGTOOL" get 2>/dev/null
+	LIBSMBIOS_C_SO="$LIBSMBIOS_SO" "$TAGTOOL" get
 }
 
 # DMI view of the tag: cached at boot, so it lags a fresh NVRAM write.
@@ -192,13 +202,46 @@ dmi_tag() {
 	dmidecode -s system-serial-number 2>/dev/null
 }
 
-# Tag embedded in the license XML.
-license_tag() {
+# Parse trusted license structure with the same local boundary as the Python
+# client. Reject DTDs before expansion; namespace prefixes are immaterial.
+_license_field() {
 	[[ -f "$LICENSE_XML" ]] || return 1
-	# '#' as delimiter: the pattern itself contains ':' via the lns: prefix.
-	sed -n 's#.*<lns:ServiceTag>\([^<]*\)</lns:ServiceTag>.*#\1#p' "$LICENSE_XML" \
-		| head -1
+	python3 - "$LICENSE_XML" "$1" <<'PYXML'
+import re
+import sys
+import xml.etree.ElementTree as ET
+
+
+class NoDTDTreeBuilder(ET.TreeBuilder):
+    def doctype(self, name, pubid, system):
+        raise ValueError("DTD declarations are not supported")
+
+
+try:
+    with open(sys.argv[1], "rb") as source:
+        data = source.read(64 * 1024 * 1024 + 1)
+    if len(data) > 64 * 1024 * 1024:
+        raise ValueError("license exceeds the 64 MiB limit")
+    root = ET.fromstring(data, parser=ET.XMLParser(target=NoDTDTreeBuilder()))
+    ns = "{http://www.dell.com/2011/12G/licensing}"
+    if root.tag != ns + "LicenseClass":
+        raise ValueError("expected a Dell LicenseClass root element")
+    tags = root.findall(".//" + ns + "ServiceTag")
+    values = [(node.text or "").strip() for node in tags]
+    if len(tags) != 1 or len(tags[0]) or not re.fullmatch(r"[A-Za-z0-9]{1,7}", values[0]):
+        raise ValueError("expected exactly one 1-7 character alphanumeric ServiceTag")
+except (OSError, ET.ParseError, ValueError) as exc:
+    print(f"invalid license XML: {exc}", file=sys.stderr)
+    sys.exit(1)
+if sys.argv[2] == "signature":
+    sys.exit(0 if root.find(".//{http://www.w3.org/2000/09/xmldsig#}Signature") is not None else 1)
+print(values[0])
+PYXML
 }
+
+license_tag() { _license_field tag; }
+# Structural presence only; this is not cryptographic signature verification.
+license_signature_present() { _license_field signature; }
 
 # What the target tag should be: explicit config value, else from the XML.
 desired_tag() {
@@ -213,25 +256,43 @@ require_root() {
 	[[ "$(id -u)" -eq 0 ]] || die "must run as root - prefix the command with sudo"
 }
 
-# Preserve the original tag before any write. Requires root.
-# Prints ONLY the backup path on stdout; all chatter goes to stderr so
-# callers can do: path="$(backup_tag)".
-backup_tag() {
-	local tag
-	tag="$(tagtool_get || true)"
-	if [[ -z "$tag" ]]; then
-		warn "could not read tag for backup" >&2
+# Create a state directory without changing an existing directory's ownership
+# or permissions. Callers run this in the account that will own the state.
+prepare_state_dir() {
+	local dir="$1"
+	if ! (umask 077; mkdir -p -- "$dir"); then
+		fail "cannot create state directory: $dir"
 		return 1
 	fi
-	local f
-	f="$BACKUP_DIR/original-tag-$(date +%Y%m%d-%H%M%S).txt"
-	{
-		printf 'original_service_tag=%s\n' "$tag"
-		printf 'captured=%s\n' "$(date -Is)"
-		printf 'hostname=%s\n' "$(hostname)"
-		printf 'dmi_tag=%s\n' "$(dmi_tag || echo unknown)"
-	} > "$f"
-	chmod 600 "$f"
+	if [[ ! -d "$dir" || ! -w "$dir" || ! -x "$dir" ]]; then
+		fail "state directory is not writable by $(id -un): $dir; choose a writable path in config"
+		return 1
+	fi
+}
+
+# Preserve the original tag before any write. Every failure is checked even
+# when the function is used in an if/OR-list (where Bash suppresses errexit).
+# Prints ONLY the completed backup path on stdout.
+backup_tag() {
+	local tag f captured host dmi
+	if ! tag="$(tagtool_get)" || [[ -z "$tag" ]]; then
+		warn "could not read tag for backup"
+		return 1
+	fi
+	prepare_state_dir "$BACKUP_DIR" || return 1
+	captured="$(date -Is)" || return 1
+	host="$(hostname)" || return 1
+	dmi="$(dmi_tag)" || dmi=unknown
+	f="$(umask 077; mktemp "$BACKUP_DIR/original-tag-$(date +%Y%m%d-%H%M%S)-XXXXXX.txt")" || {
+		fail "cannot create original-tag backup in $BACKUP_DIR"
+		return 1
+	}
+	if ! printf 'original_service_tag=%s\ncaptured=%s\nhostname=%s\ndmi_tag=%s\n' \
+		"$tag" "$captured" "$host" "$dmi" >"$f" || ! chmod 600 -- "$f"; then
+		rm -f -- "$f"
+		fail "could not finish original-tag backup"
+		return 1
+	fi
 	ok "original tag ($tag) backed up: $f" >&2
 	printf '%s\n' "$f"
 }

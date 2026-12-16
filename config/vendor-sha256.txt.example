@@ -1,0 +1,12 @@
+# Required input for scripts/build.sh; this file contains no trusted digests.
+# Obtain SHA-256 values for these exact RPMs from an independently authenticated
+# publisher record, signature verification, or a reviewed internal source.
+# Do not fill this manifest by hashing files downloaded from the same unverified
+# source: that detects later changes but does not authenticate their origin.
+#
+# Copy to config/vendor-sha256.txt (ignored by Git), or pass --checksum-file FILE.
+# Supply exactly one sha256sum-format line per package, replacing each commented
+# placeholder with 64 hexadecimal digits and removing the leading comment.
+#
+# <trusted-sha256>  libsmbios-2.2.27-4.12.1.el6.x86_64.rpm
+# <trusted-sha256>  smbios-utils-bin-2.2.27-4.12.1.el6.x86_64.rpm
