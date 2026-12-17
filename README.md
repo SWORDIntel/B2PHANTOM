@@ -1,4 +1,4 @@
-# B2PHANTOM
+![B2PHANTOM](assets/b2phantom-logo.png)
 
 *Ring −2 doesn't need CentOS 6.*
 
@@ -214,6 +214,7 @@ unavailable), even when the vendor setter itself reported success.
 
 ```
 B2PHANTOM/
+├── assets/b2phantom-logo.png        README header banner
 ├── setup.sh                         TUI/text guide
 ├── svctag                           compiled binary (gitignored)
 ├── src/svctag.c                     dlopen + get/set/check, ~390 lines
