@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""idrac7-wsman.py - remote iDRAC7 operations over WSMAN (works on Express).
+"""idrac7-wsman.py - remote iDRAC7 operations over WSMAN.
 
-Every operation here was discovered live against iDRAC7 firmware 2.65:
-Redfish has NO license endpoint on this firmware, and SSH/racadm is refused
-while the box is on Express - WSMAN is the only remote control surface, and
-it answers on Express.
+The project's tested iDRAC7 firmware 2.65 system answered these WSMAN
+operations while on Express. That system exposed no Redfish license
+endpoint and refused SSH/racadm in the tested configuration.
 
 Commands:
   check           read the iDRAC's service tag (Redfish SKU), compare to --tag
@@ -14,12 +13,13 @@ Commands:
   export-factory  LCC ExportFactoryConfiguration to an NFS/CIFS share
   job-status      read one lifecycle job (JID_...)
 
-TLS: certificate verification is on by default. The factory iDRAC7 cert is
-self-signed and expired (2011-2021), so a stock box cannot be validated
-against a CA - pin the public key instead. curl's --pinnedpubkey is enforced
-independently of -k, so the pin, not the chain, becomes the trust anchor:
+TLS: certificate verification is on by default. The certificate observed
+on the project's tested system was self-signed and expired (2011-2021).
+A verified public-key pin can be used for that configuration. curl's
+--pinnedpubkey is enforced independently of -k, so in pin-only mode the
+pin becomes the trust anchor:
 
-  # first contact: print the fingerprint, remember the pin
+  # establish peer identity independently first: this adopts and uses the key immediately
   idrac7-wsman.py check --host H --user root --trust-cert --pin-file idrac7.pin
   # every later run
   idrac7-wsman.py check --host H --user root --pin-file idrac7.pin
@@ -34,23 +34,29 @@ The secret is handed to curl as a config file on stdin (-K -), never on argv.
 
 Jobs: LCC exports are asynchronous - ReturnValue=4096 means the iDRAC queued
 the job, not that a file reached the share. The export commands therefore
-track the DCIM_LifecycleJob instance to a terminal state and then look for
-the file on the share (--verify-path overrides the derived path).
+track the DCIM_LifecycleJob instance to a terminal state and then validate
+the fresh XML file at the explicitly supplied local --verify-path.
 
 Exit codes: 0 ok, 2 retryable (tag not latched / job still running /
 unverified), 3 failed, 4 usage or configuration error.
 """
 import argparse
 import base64
+import binascii
 import getpass
 import hashlib
+import ipaddress
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
+import xml.etree.ElementTree as ET
+from urllib.parse import urlsplit
 
 WSMAN = "/wsman"
 CIM = "http://schemas.dmtf.org/wbem/wscim/1/cim-schema/2/root/dcim"
@@ -58,6 +64,15 @@ LIC_SVC = f"{CIM}/DCIM_LicenseManagementService"
 LC_SVC = f"{CIM}/DCIM_LCService"
 JOB_RES = f"{CIM}/DCIM_LifecycleJob"      # the URI a plain Get accepts
 ACT_GET = "http://schemas.xmlsoap.org/ws/2004/09/transfer/Get"
+SOAP_NS = "http://www.w3.org/2003/05/soap-envelope"
+WSA_NS = "http://schemas.xmlsoap.org/ws/2004/08/addressing"
+WSMAN_NS = "http://schemas.dmtf.org/wbem/wsman/1/wsman.xsd"
+LICENSE_NS = "http://www.dell.com/2011/12G/licensing"
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+MAX_XML_BYTES = 64 * 1024 * 1024
+
+for _prefix, _namespace in (("s", SOAP_NS), ("wsa", WSA_NS), ("wsman", WSMAN_NS)):
+    ET.register_namespace(_prefix, _namespace)
 
 # Filled once by configure_tls(): curl flags that carry policy.
 TLS_ARGS = []
@@ -70,19 +85,76 @@ CURL_HINTS = {
     7: "connection refused - is the iDRAC answering on 443?",
     28: "timed out",
     35: "TLS handshake failed",
-    60: "TLS certificate verification failed. The factory iDRAC7 cert is "
-        "self-signed, expired and RSA-1024 (modern OpenSSL rejects the key), "
-        "so pin it (--trust-cert --pin-file FILE), or install a valid "
-        "certificate and use --cacert. --insecure disables verification.",
+    60: "TLS certificate verification failed. Use a valid certificate and "
+        "trusted CA, or an independently verified public-key pin. "
+        "--trust-cert explicitly adopts the peer's current certificate; "
+        "--insecure disables certificate verification.",
     90: "pinned public key mismatch - the iDRAC presented a different key "
         "than the one pinned (certificate replaced, or the wrong host)",
 }
 
 
 class CurlError(RuntimeError):
-    def __init__(self, rc, msg):
+    def __init__(self, rc, msg, http_status=None):
         self.rc = rc
+        self.http_status = http_status
         super().__init__(msg)
+
+
+class ProtocolError(RuntimeError):
+    """The peer returned data that cannot confirm the requested operation."""
+
+
+class UsageParser(argparse.ArgumentParser):
+    def error(self, message):
+        self.print_usage(sys.stderr)
+        self.exit(4, f"error: {message}\n")
+
+
+class NoDTDTreeBuilder(ET.TreeBuilder):
+    def doctype(self, name, pubid, system):
+        raise ValueError("DTD declarations are not supported")
+
+
+def parse_xml(data):
+    """Parse a complete, bounded document without DTD/entity declarations."""
+    if len(data) > MAX_XML_BYTES:
+        raise ValueError(f"XML exceeds {MAX_XML_BYTES} bytes")
+    return ET.fromstring(data, parser=ET.XMLParser(target=NoDTDTreeBuilder()))
+
+
+def read_xml(path):
+    with open(path, "rb") as fh:
+        data = fh.read(MAX_XML_BYTES + 1)
+    if len(data) > MAX_XML_BYTES:
+        raise ValueError(f"{path} exceeds {MAX_XML_BYTES} bytes")
+    return data
+
+
+def local_name(tag):
+    return tag.rsplit("}", 1)[-1]
+
+
+def response_body(value):
+    try:
+        root = value if isinstance(value, ET.Element) else parse_xml(value)
+    except (ET.ParseError, ValueError) as e:
+        raise ProtocolError(f"invalid XML response: {e}") from e
+    if root.tag in (f"{{{SOAP_NS}}}Envelope",
+                    "{http://schemas.xmlsoap.org/soap/envelope/}Envelope"):
+        ns = root.tag.rsplit("}", 1)[0] + "}"
+        bodies = root.findall(ns + "Body")
+        if len(bodies) != 1:
+            raise ProtocolError("SOAP response must contain exactly one Body")
+        return bodies[0]
+    return root
+
+
+def field(root, name):
+    for element in root.iter():
+        if local_name(element.tag) == name:
+            return (element.text or "").strip()
+    return ""
 
 
 def die(msg, code=4):
@@ -92,7 +164,11 @@ def die(msg, code=4):
 
 # ------------------------------------------------------------------- tls ----
 def _openssl(args, data):
-    r = subprocess.run(["openssl", *args], input=data, capture_output=True)
+    try:
+        r = subprocess.run(["openssl", *args], input=data, capture_output=True,
+                           timeout=30, check=False)
+    except subprocess.TimeoutExpired:
+        die("openssl certificate processing timed out")
     if r.returncode != 0:
         die(f"openssl {' '.join(args)} failed: "
             f"{r.stderr.decode(errors='replace').strip()}")
@@ -110,7 +186,7 @@ def cert_identity(pem):
 
 def read_cert(path):
     try:
-        data = open(path, "rb").read()
+        data = read_xml(path)
     except OSError as e:
         die(f"cannot read {path}: {e}")
     if b"BEGIN CERTIFICATE" in data:
@@ -119,48 +195,87 @@ def read_cert(path):
 
 
 def fetch_peer_cert(host, port=443):
-    cmd = ["openssl", "s_client", "-connect", f"{host}:{port}"]
-    if not re.fullmatch(r"[0-9.]+", host):       # SNI with a bare IP breaks some stacks
-        cmd += ["-servername", host]
+    endpoint = urlsplit("https://" + host)
+    name = endpoint.hostname
+    port = endpoint.port or port
+    address = f"[{name}]" if ":" in name else name
+    cmd = ["openssl", "s_client", "-connect", f"{address}:{port}"]
     try:
-        r = subprocess.run(cmd, input=b"", capture_output=True, timeout=60)
+        ipaddress.ip_address(name)
+    except ValueError:
+        cmd += ["-servername", name]
+    try:
+        r = subprocess.run(cmd, input=b"", capture_output=True, timeout=60,
+                           check=False)
     except (OSError, subprocess.TimeoutExpired) as e:
         die(f"could not run openssl s_client against {host}:{port}: {e}")
     m = re.search(rb"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----",
-                  r.stdout, re.S)
+                  r.stdout, re.DOTALL)
     if not m:
         die(f"could not read the iDRAC certificate from {host}:{port}\n"
             f"{r.stderr.decode(errors='replace').strip()}")
     return m.group(0) + b"\n"
 
 
+def normalize_pin(pin, allow_bare=False):
+    pin = pin.strip()
+    if allow_bare and not pin.startswith("sha256//"):
+        pin = "sha256//" + pin
+    for part in pin.split(";"):
+        if not part.startswith("sha256//"):
+            die("public-key pins must use sha256// followed by a base64 SHA-256 digest")
+        try:
+            raw = base64.b64decode(part[8:], validate=True)
+        except (binascii.Error, ValueError):
+            die("invalid base64 in public-key pin")
+        if len(raw) != 32 or base64.b64encode(raw).decode() != part[8:]:
+            die("public-key pin must contain a SHA-256 digest (32 bytes)")
+    return pin
+
+
 def read_pin_file(path):
     try:
-        lines = open(path).read().splitlines()
-    except OSError as e:
+        with open(path, encoding="utf-8") as fh:
+            data = fh.read(16385)
+    except (OSError, UnicodeError) as e:
         die(f"cannot read --pin-file {path}: {e}")
-    for ln in lines:
-        if not ln.strip() or ln.lstrip().startswith("#"):
-            continue
-        m = re.search(r"(sha256//\S+)", ln)
-        if m:
-            return m.group(1)
-    die(f"no sha256// pin in {path} - capture one with --trust-cert")
+    if len(data) > 16384:
+        die(f"pin file {path} is too large")
+    pins = [ln.strip() for ln in data.splitlines()
+            if ln.strip() and not ln.lstrip().startswith("#")]
+    if len(pins) != 1:
+        die(f"{path} must contain exactly one sha256// pin line")
+    return normalize_pin(pins[0])
 
 
 def write_pin_file(path, host, fingerprint, spki):
-    tmp = path + ".tmp"
-    with open(tmp, "w") as fh:
-        fh.write(f"# {host} {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
-        fh.write(f"# sha256 {fingerprint}\n")
-        fh.write(f"sha256//{spki}\n")
-    os.replace(tmp, path)
-    os.chmod(path, 0o644)
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", delete=False,
+                                         dir=os.path.dirname(os.path.abspath(path)),
+                                         prefix=".idrac-pin-") as fh:
+            tmp = fh.name
+            fh.write(f"# {host} {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+            fh.write(f"# sha256 {fingerprint}\n")
+            fh.write(f"sha256//{spki}\n")
+            os.fchmod(fh.fileno(), 0o644)
+        os.replace(tmp, path)
+        tmp = None
+    finally:
+        if tmp is not None:
+            os.unlink(tmp)
+
+
+def environment_path(value):
+    return value if os.path.isabs(value) else os.path.join(PROJECT_ROOT, value)
 
 
 def configure_tls(a):
     global TLS_ARGS
+    TLS_ARGS = []
     pin = (a.pinned_pubkey or "").strip()
+    if pin:
+        pin = normalize_pin(pin, allow_bare=True)
     if not pin and a.pin_cert:
         fp, spki = cert_identity(read_cert(a.pin_cert))
         print(f"pin from {a.pin_cert}: sha256 {fp}")
@@ -175,14 +290,20 @@ def configure_tls(a):
         if a.pin_file:
             write_pin_file(a.pin_file, a.host, fp, spki)
             print(f"pin stored in      : {a.pin_file}")
-    pin = pin or os.environ.get("IDRAC_TLS_PIN", "").strip()
-    if pin and "//" not in pin:
-        pin = "sha256//" + pin
-    cacert = a.cacert or os.environ.get("IDRAC_TLS_CACERT") or ""
-    insecure = a.insecure or os.environ.get("IDRAC_TLS_INSECURE", "").lower() in (
-        "1", "yes", "true", "on")
+    if not pin:
+        env_pin = os.environ.get("IDRAC_TLS_PIN", "").strip()
+        if env_pin:
+            pin = (normalize_pin(env_pin) if env_pin.startswith("sha256//")
+                   else read_pin_file(environment_path(env_pin)))
+    cacert = a.cacert or ""
+    if not cacert and os.environ.get("IDRAC_TLS_CACERT", "").strip():
+        cacert = environment_path(os.environ["IDRAC_TLS_CACERT"].strip())
+    env_insecure = os.environ.get("IDRAC_TLS_INSECURE", "").strip().lower()
+    if env_insecure not in ("", "0", "no", "false", "off", "1", "yes", "true", "on"):
+        die("IDRAC_TLS_INSECURE must be yes/no, true/false, on/off or 1/0")
+    insecure = a.insecure or env_insecure in ("1", "yes", "true", "on")
 
-    if cacert and not os.access(cacert, os.R_OK):
+    if cacert and (not os.path.isfile(cacert) or not os.access(cacert, os.R_OK)):
         die(f"--cacert {cacert} is not readable")
 
     if insecure:
@@ -210,8 +331,10 @@ def cfg_escape(s):
 
 def curl(host, user, password, url, data=None, headers=None, timeout=120):
     """POST/GET through curl with the secret passed on stdin, not argv."""
+    if timeout <= 0:
+        raise ValueError("request timeout must be positive")
     cmd = ["curl", "-sS", "--max-time", str(timeout), "--proto", "=https",
-           "-K", "-", *TLS_ARGS]
+           "--write-out", "\n%{http_code}", "-K", "-", *TLS_ARGS]
     if data is not None:
         cmd += ["-X", "POST", "-H",
                 "Content-Type: application/soap+xml;charset=UTF-8", "-d", data]
@@ -219,119 +342,156 @@ def curl(host, user, password, url, data=None, headers=None, timeout=120):
         cmd += ["-H", h]
     cmd.append(url)
     conf = f'user = "{cfg_escape(user + ":" + password)}"\n'
-    r = subprocess.run(cmd, input=conf, capture_output=True, text=True)
+    try:
+        r = subprocess.run(cmd, input=conf, capture_output=True, text=True,
+                           timeout=timeout + 5, check=False)
+    except subprocess.TimeoutExpired as e:
+        raise CurlError(28, f"{url}: curl process timed out") from e
     if r.returncode != 0:
         # curl's first line carries the reason; the rest is boilerplate.
         detail = [l for l in r.stderr.strip().splitlines() if l.strip()]
         raise CurlError(r.returncode,
                         f"{url}: {detail[0] if detail else 'curl failed'}")
-    return r.stdout
+    out, separator, status = r.stdout.rpartition("\n")
+    if not separator or not re.fullmatch(r"[0-9]{3}", status):
+        raise ProtocolError("curl did not return an HTTP status")
+    if not 200 <= int(status) < 300:
+        raise CurlError(22, f"{url}: HTTP {status}", http_status=int(status))
+    return out
 
 
-def envelope(host, action, res, selectors="", body="", op_timeout=None):
-    guard = (f'<wsman:OperationTimeout>PT{op_timeout}S</wsman:OperationTimeout>'
-             if op_timeout else "")
-    return (
-        '<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"'
-        ' xmlns:wsa="http://schemas.xmlsoap.org/ws/2004/08/addressing"'
-        ' xmlns:wsman="http://schemas.dmtf.org/wbem/wsman/1/wsman.xsd">'
-        f'<s:Header><wsa:To>https://{host}{WSMAN}</wsa:To>'
-        '<wsa:ReplyTo><wsa:Address>http://schemas.xmlsoap.org/ws/2004/08/'
-        'addressing/role/anonymous</wsa:Address></wsa:ReplyTo>'
-        f'<wsa:MessageID>uuid:{uuid.uuid4()}</wsa:MessageID>'
-        f'<wsa:Action>{action}</wsa:Action>'
-        f'<wsman:ResourceURI>{res}</wsman:ResourceURI>'
-        f'{selectors}{guard}</s:Header><s:Body>{body}</s:Body></s:Envelope>')
+def envelope(host, action, res, selectors=None, body=None, op_timeout=None):
+    root = ET.Element(f"{{{SOAP_NS}}}Envelope")
+    header = ET.SubElement(root, f"{{{SOAP_NS}}}Header")
+    ET.SubElement(header, f"{{{WSA_NS}}}To").text = f"https://{host}{WSMAN}"
+    reply = ET.SubElement(header, f"{{{WSA_NS}}}ReplyTo")
+    ET.SubElement(reply, f"{{{WSA_NS}}}Address").text = f"{WSA_NS}/role/anonymous"
+    ET.SubElement(header, f"{{{WSA_NS}}}MessageID").text = f"uuid:{uuid.uuid4()}"
+    ET.SubElement(header, f"{{{WSA_NS}}}Action").text = action
+    ET.SubElement(header, f"{{{WSMAN_NS}}}ResourceURI").text = res
+    if selectors:
+        selection = ET.SubElement(header, f"{{{WSMAN_NS}}}SelectorSet")
+        for name, value in selectors.items():
+            ET.SubElement(selection, f"{{{WSMAN_NS}}}Selector", Name=name).text = value
+    if op_timeout:
+        ET.SubElement(header, f"{{{WSMAN_NS}}}OperationTimeout").text = f"PT{op_timeout}S"
+    payload = ET.SubElement(root, f"{{{SOAP_NS}}}Body")
+    if body is not None:
+        payload.append(body)
+    return ET.tostring(root, encoding="unicode")
 
 
-def wsman_post(host, user, password, action, res, selectors="", body="",
+def wsman_post(host, user, password, action, res, selectors=None, body=None,
                timeout=120):
     out = curl(host, user, password, f"https://{host}{WSMAN}",
                data=envelope(host, action, res, selectors, body, op_timeout=timeout),
                timeout=timeout)
-    m = re.search(r"<s:Body>(.*)</s:Body>", out, re.S)
-    return m.group(1) if m else out
+    return response_body(out)
 
 
-def wsman_invoke(host, user, password, cls, method, body_extra="", timeout=120):
+def wsman_invoke(host, user, password, cls, method, body_extra=None, timeout=120):
     """Invoke a WSMAN method with Dell's standard singleton selector set."""
     res = f"{CIM}/{cls}"
     name = cls.replace("DCIM_", "")
-    sel = (f'<wsman:SelectorSet>'
-           f'<wsman:Selector Name="SystemCreationClassName">DCIM_ComputerSystem</wsman:Selector>'
-           f'<wsman:Selector Name="SystemName">DCIM:ComputerSystem</wsman:Selector>'
-           f'<wsman:Selector Name="CreationClassName">{cls}</wsman:Selector>'
-           f'<wsman:Selector Name="Name">DCIM:{name}</wsman:Selector>'
-           f'</wsman:SelectorSet>')
-    body = f'<p:{method}_INPUT xmlns:p="{res}">{body_extra}</p:{method}_INPUT>'
+    sel = {"SystemCreationClassName": "DCIM_ComputerSystem",
+           "SystemName": "DCIM:ComputerSystem", "CreationClassName": cls,
+           "Name": f"DCIM:{name}"}
+    ET.register_namespace("p", res)
+    body = ET.Element(f"{{{res}}}{method}_INPUT")
+    for key, value in (body_extra or {}).items():
+        ET.SubElement(body, f"{{{res}}}{key}").text = value
     return wsman_post(host, user, password, f"{res}/{method}", res, sel, body,
                       timeout=timeout)
 
 
 def parse_output(txt):
-    rv = re.search(r"ReturnValue>(\d+)", txt)
-    msg = re.search(r"Message>([^<]+)", txt)
-    mid = re.search(r"MessageID>([^<]+)", txt)
-    return (int(rv.group(1)) if rv else None,
-            msg.group(1) if msg else "",
-            mid.group(1) if mid else "")
+    root = response_body(txt)
+    values = [element for element in root.iter()
+              if local_name(element.tag) == "ReturnValue"]
+    if len(values) > 1:
+        raise ProtocolError("ambiguous ReturnValue in response")
+    rv = (values[0].text or "").strip() if values else ""
+    if values and not re.fullmatch(r"[0-9]+", rv):
+        raise ProtocolError("invalid ReturnValue in response")
+    return (int(rv) if rv else None, field(root, "Message"), field(root, "MessageID"))
 
 
 def redfish_get(host, user, password, path, timeout=20):
     out = curl(host, user, password, f"https://{host}{path}", timeout=timeout)
     try:
         return json.loads(out)
-    except json.JSONDecodeError:
-        return None
+    except json.JSONDecodeError as e:
+        raise ProtocolError("invalid JSON response from Redfish") from e
 
 
 def redfish_sku(host, user, password):
     d = redfish_get(host, user, password, "/redfish/v1/Systems/System.Embedded.1")
-    return d.get("SKU") if d else None
+    sku = d.get("SKU") if isinstance(d, dict) else None
+    return sku if isinstance(sku, str) and sku.strip() else None
 
 
 def license_tag(xml_text):
-    m = re.search(r"<lns:ServiceTag>([^<]+)</lns:ServiceTag>", xml_text)
-    return m.group(1) if m else None
+    root = parse_xml(xml_text)
+    if root.tag != f"{{{LICENSE_NS}}}LicenseClass":
+        raise ValueError("license XML must have a Dell LicenseClass root")
+    tags = list(root.iter(f"{{{LICENSE_NS}}}ServiceTag"))
+    if len(tags) != 1 or len(tags[0]):
+        raise ValueError("license XML must contain exactly one ServiceTag value")
+    tag = (tags[0].text or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9]{1,7}", tag):
+        raise ValueError("license ServiceTag must contain 1-7 ASCII letters or digits")
+    return tag
+
+
+def load_license(a):
+    cached = getattr(a, "_license_data", None)
+    if cached is not None:
+        return cached
+    if not a.license:
+        die("--license required for import")
+    raw = read_xml(a.license)
+    return raw, license_tag(raw)
 
 
 # ------------------------------------------------------------------- jobs --
 def parse_job(txt):
     """(resource URI, instance ID) of the job an LCC method queued."""
-    block = re.search(r"<(?:\w+:)?Job>(.*?)</(?:\w+:)?Job>", txt, re.S)
-    blk = block.group(1) if block else txt
-    uri = re.search(r"<(?:\w+:)?ResourceURI>([^<]+)</", blk)
-    jid = (re.search(r'Selector Name="InstanceID">([^<]+)<', blk)
-           or re.search(r"\b(JID_[A-Za-z0-9_]+)\b", blk))
-    if not jid:
+    root = response_body(txt)
+    block = next((e for e in root.iter() if local_name(e.tag) == "Job"), root)
+    ids = [(e.text or "").strip() for e in block.iter()
+           if local_name(e.tag) == "Selector" and e.get("Name") == "InstanceID"]
+    if not ids:
+        ids = [(e.text or "").strip() for e in block.iter()
+               if re.fullmatch(r"JID_[A-Za-z0-9_]+", (e.text or "").strip())]
+    if not ids:
         return None
-    return (uri.group(1) if uri else JOB_RES, jid.group(1))
+    if len(set(ids)) != 1 or not re.fullmatch(r"JID_[A-Za-z0-9_]+", ids[0]):
+        raise ProtocolError("invalid or ambiguous job InstanceID in response")
+    return (field(block, "ResourceURI") or JOB_RES, ids[0])
 
 
 def job_state(host, user, password, res_uri, jid, timeout=60):
     """Read one lifecycle job instance (WS-Transfer Get by InstanceID)."""
-    sel = (f'<wsman:SelectorSet>'
-           f'<wsman:Selector Name="InstanceID">{jid}</wsman:Selector>'
-           f'<wsman:Selector Name="__cimnamespace">root/dcim</wsman:Selector>'
-           f'</wsman:SelectorSet>')
+    sel = {"InstanceID": jid, "__cimnamespace": "root/dcim"}
     txt = wsman_post(host, user, password, ACT_GET, res_uri, sel, timeout=timeout)
-
-    def field(tag):
-        m = re.search(rf"<(?:\w+:)?{tag}>([^<]*)<", txt)
-        return m.group(1) if m else ""
-
-    return {"instance_id": jid, "status": field("JobStatus"),
-            "percent": field("PercentComplete"), "name": field("Name"),
-            "message": field("Message"), "message_id": field("MessageID")}
+    root = response_body(txt)
+    return {"instance_id": jid, "status": field(root, "JobStatus"),
+            "percent": field(root, "PercentComplete"), "name": field(root, "Name"),
+            "message": field(root, "Message"), "message_id": field(root, "MessageID")}
 
 
 def wait_job(host, user, password, job, timeout, interval=10):
     """Poll to a terminal state. 0 done, 3 failed, 2 still running."""
     uri, jid = job
-    deadline = time.time() + timeout
+    deadline = time.monotonic() + timeout
     last = None
+    st = {"instance_id": jid, "status": "", "percent": "", "name": "",
+          "message": "", "message_id": ""}
     while True:
-        st = job_state(host, user, password, uri, jid)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return 2, st
+        st = job_state(host, user, password, uri, jid, timeout=min(60, remaining))
         line = (f"{jid}: {st['status'] or '?'} {st['percent'] or '0'}%"
                 f"{' - ' + st['message'] if st['message'] and st['message'] != 'NA' else ''}")
         if line != last:
@@ -341,9 +501,10 @@ def wait_job(host, user, password, job, timeout, interval=10):
             return 0, st
         if st["status"] in JOB_BAD:
             return 3, st
-        if time.time() >= deadline:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
             return 2, st
-        time.sleep(interval)
+        time.sleep(min(interval, remaining))
 
 
 def stat_sig(paths):
@@ -357,56 +518,77 @@ def stat_sig(paths):
     return sig
 
 
-def verify_export(paths, before, grace=30):
-    """0 verified, 3 stale/missing, 2 not checkable from here."""
+def verify_export(paths, before, grace=30, expected_root="SystemConfiguration"):
+    """Check freshness, a complete XML document and basic profile structure.
+
+    This is not vendor schema validation or proof that a backup can be restored.
+    """
     if not paths:
-        return 2, "the share is not mounted on this host"
-    deadline = time.time() + grace
+        return 2, "no explicit local --verify-path was supplied"
+
+    def nonblocking_open(path, flags):
+        return os.open(path, flags | os.O_NONBLOCK)
+
+    deadline = time.monotonic() + grace
     detail = ""
     while True:
         for p in paths:
             try:
-                st = os.stat(p)
-            except OSError:
-                detail = f"no file at {p}"
+                with open(p, "rb", opener=nonblocking_open) as fh:
+                    st = os.fstat(fh.fileno())
+                    if not stat.S_ISREG(st.st_mode):
+                        detail = f"{p} is not a regular file"
+                        continue
+                    signature = (st.st_size, st.st_mtime_ns)
+                    if before.get(p) == signature:
+                        detail = f"{p} was not rewritten by this export"
+                        continue
+                    root = parse_xml(fh.read(MAX_XML_BYTES + 1))
+                    after = os.fstat(fh.fileno())
+                if signature != (after.st_size, after.st_mtime_ns):
+                    detail = f"{p} changed while it was being read"
+                    continue
+            except (OSError, ET.ParseError, ValueError) as e:
+                detail = f"{p} is not a readable, complete XML document: {e}"
                 continue
-            if st.st_size < 512:
-                detail = f"{p} is only {st.st_size} bytes"
+            if local_name(root.tag) != expected_root:
+                detail = f"{p} has root {local_name(root.tag)!r}, expected {expected_root}"
                 continue
-            if before.get(p) == (st.st_size, st.st_mtime_ns):
-                detail = f"{p} was not rewritten by this export"
+            required = {"Component"} if expected_root == "SystemConfiguration" else {"INSTANCE", "CLASS"}
+            if not any(local_name(e.tag) in required and len(e) for e in root.iter()):
+                detail = f"{p} contains no {expected_root} configuration data"
                 continue
-            with open(p, "rb") as fh:
-                head = fh.read(64).lstrip()
-            if not head.startswith(b"<"):
-                detail = f"{p} is not XML"
-                continue
-            return 0, f"{p} ({st.st_size} bytes, {time.ctime(st.st_mtime)})"
-        if time.time() >= deadline:
+            return 0, (f"{p} ({st.st_size} bytes, {time.ctime(st.st_mtime)}; "
+                       f"complete {expected_root} XML)")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
             return 3, detail
-        time.sleep(3)
+        time.sleep(min(3, remaining))
 
 
 # ---------------------------------------------------------------- commands --
 def cmd_check(a):
+    expected = a.tag
+    if a.license:
+        _, ltag = load_license(a)
+        print(f"license binds to  : {ltag}")
+        if expected and expected != ltag:
+            print(f"license tag '{ltag}' != expected '{expected}'", file=sys.stderr)
+            return 4
+        expected = expected or ltag
     sku = redfish_sku(a.host, a.user, a.password)
     if sku is None:
         print("iDRAC not answering on Redfish", file=sys.stderr)
         return 2
     print(f"iDRAC service tag : {sku}")
-    if a.license:
-        xml_text = open(a.license).read()
-        print(f"license binds to  : {license_tag(xml_text)}")
-        a.tag = license_tag(xml_text)
-    if a.tag:
-        print(f"expected tag      : {a.tag}")
-        return 0 if sku == a.tag else 2
+    if expected:
+        print(f"expected tag      : {expected}")
+        return 0 if sku == expected else 2
     return 0
 
 
 def cmd_import(a):
-    xml_text = open(a.license).read()
-    ltag = license_tag(xml_text)
+    xml_text, ltag = load_license(a)
     target = a.tag or ltag
     if ltag != target:
         print(f"license tag '{ltag}' != expected '{target}'", file=sys.stderr)
@@ -420,11 +602,10 @@ def cmd_import(a):
         print(f"tag not latched yet ({sku}) - host has not POSTed with {target}",
               file=sys.stderr)
         return 2
-    b64 = base64.b64encode(xml_text.encode()).decode()
+    b64 = base64.b64encode(xml_text).decode()
     txt = wsman_invoke(a.host, a.user, a.password, "DCIM_LicenseManagementService",
                        "ImportLicense",
-                       f"<p:LicenseFile>{b64}</p:LicenseFile>"
-                       f"<p:FQDD>iDRAC.Embedded.1</p:FQDD><p:ImportOptions>1</p:ImportOptions>")
+                       {"LicenseFile": b64, "FQDD": "iDRAC.Embedded.1", "ImportOptions": "1"})
     rv, msg, mid = parse_output(txt)
     print(f"ImportLicense     : ReturnValue={rv} [{mid}] {msg}")
     if rv == 0 or mid in ("LIC900", "LIC018"):  # LIC018 = already imported
@@ -441,16 +622,20 @@ def cmd_export_license(a):
         return 4
     txt = wsman_invoke(a.host, a.user, a.password, "DCIM_LicenseManagementService",
                        "ExportLicense",
-                       f"<p:EntitlementID>{a.entitlement_id}</p:EntitlementID>"
-                       f"<p:FQDD>iDRAC.Embedded.1</p:FQDD>")
-    m = re.search(r"<n1:LicenseFile>([^<]+)</n1:LicenseFile>", txt)
+                       {"EntitlementID": a.entitlement_id, "FQDD": "iDRAC.Embedded.1"})
+    encoded = field(response_body(txt), "LicenseFile")
     rv, msg, mid = parse_output(txt)
-    if not m:
+    if rv != 0 or not encoded:
         print(f"ExportLicense: ReturnValue={rv} [{mid}] {msg}", file=sys.stderr)
         return 3
-    raw = base64.b64decode(m.group(1))
+    try:
+        raw = base64.b64decode("".join(encoded.split()), validate=True)
+        license_tag(raw)
+    except (binascii.Error, ValueError, ET.ParseError) as e:
+        raise ProtocolError(f"invalid exported license: {e}") from e
     out = a.out or f"license-{a.host}.xml"
-    open(out, "wb").write(raw)
+    with open(out, "wb") as fh:
+        fh.write(raw)
     print(f"ExportLicense     : {len(raw)} bytes -> {out}")
     return 0
 
@@ -458,20 +643,13 @@ def cmd_export_license(a):
 def _lcc_share_args(a):
     """Share parameters accepted by both LCC export methods."""
     st = {"nfs": "0", "cifs": "2"}.get(a.share_type, a.share_type)
-    return (f"<p:ShareType>{st}</p:ShareType>"
-            f"<p:IPAddress>{a.share_ip}</p:IPAddress>"
-            f"<p:ShareName>{a.share_path}</p:ShareName>"
-            f"<p:FileName>{a.file_name}</p:FileName>")
+    return {"ShareType": st, "IPAddress": a.share_ip,
+            "ShareName": a.share_path, "FileName": a.file_name}
 
 
 def export_candidates(a):
-    """Local paths the iDRAC should write, or [] when the share is elsewhere."""
-    if a.verify_path:
-        return [a.verify_path]
-    if not os.path.isdir(a.share_path):
-        return []
-    base = os.path.join(a.share_path, a.file_name)
-    return [base] if base.endswith(".xml") else [base, base + ".xml"]
+    """The operator's explicit mapping from remote share to a local file."""
+    return [a.verify_path] if a.verify_path else []
 
 
 def run_export(a, method, cls):
@@ -492,7 +670,7 @@ def run_export(a, method, cls):
         return 2
     if a.no_wait:
         print(f"job {job[1]} queued (--no-wait): export NOT verified")
-        return 0
+        return 2
     print(f"job {job[1]} queued - waiting up to {a.wait}s")
 
     rc, st = wait_job(a.host, a.user, a.password, job, a.wait, a.wait_interval)
@@ -506,10 +684,11 @@ def run_export(a, method, cls):
         return 2
 
     if not paths:
-        print(f"job completed, but {a.share_path} is not mounted on this host: "
-              f"cannot verify the file (use --verify-path)", file=sys.stderr)
+        print("job completed, but no local --verify-path was supplied: "
+              "cannot verify the file", file=sys.stderr)
         return 2
-    rc, detail = verify_export(paths, before, a.verify_grace)
+    expected_root = "CIM" if method == "ExportFactoryConfiguration" else "SystemConfiguration"
+    rc, detail = verify_export(paths, before, a.verify_grace, expected_root)
     if rc == 0:
         print(f"verified          : {detail}")
         return 0
@@ -548,7 +727,8 @@ def cmd_job_status(a):
 def resolve_password(a):
     if a.password_file:
         try:
-            pw = open(a.password_file).readline().rstrip("\r\n")
+            with open(a.password_file, encoding="utf-8") as fh:
+                pw = fh.readline().rstrip("\r\n")
         except OSError as e:
             die(f"cannot read --password-file: {e}")
         if os.stat(a.password_file).st_mode & 0o077:
@@ -567,10 +747,24 @@ def resolve_password(a):
 
 
 # ------------------------------------------------------------------- main --
-def main():
-    ap = argparse.ArgumentParser(
+def normalize_host(host):
+    if not host or any(c.isspace() or ord(c) < 32 for c in host) or any(c in host for c in "/\\?#@"):
+        raise ValueError("--host must be a hostname or IP address, optionally with a port")
+    try:
+        if ipaddress.ip_address(host).version == 6:
+            return f"[{host}]"
+    except ValueError:
+        pass
+    endpoint = urlsplit("https://" + host)
+    if not endpoint.hostname or endpoint.hostname.startswith("-") or endpoint.port == 0:
+        raise ValueError("--host must have a valid hostname/IP address and port")
+    return host
+
+
+def main(argv=None):
+    ap = UsageParser(
         description=__doc__,
-        formatter_class=argparse.RawDescriptionHelpFormatter)
+        formatter_class=argparse.RawDescriptionHelpFormatter, allow_abbrev=False)
     ap.add_argument("cmd", choices=["check", "import", "export-license",
                                     "export-config", "export-factory",
                                     "job-status"])
@@ -592,7 +786,7 @@ def main():
     ap.add_argument("--pin-cert", help="derive the pin from this certificate")
     ap.add_argument("--pin-file", help="read (or with --trust-cert, store) the pin")
     ap.add_argument("--trust-cert", action="store_true",
-                    help="pin the certificate the iDRAC presents right now")
+                    help="immediately adopt/use the peer certificate; establish identity beforehand")
     ap.add_argument("--insecure", action="store_true",
                     help="disable TLS verification (loudly)")
     ap.add_argument("--wait", type=int, default=900,
@@ -600,20 +794,33 @@ def main():
     ap.add_argument("--no-wait", action="store_true",
                     help="return as soon as the job is queued (unverified)")
     ap.add_argument("--wait-interval", type=int, default=10)
-    ap.add_argument("--verify-path", help="local path of the exported file")
+    ap.add_argument("--verify-path", help="explicit local path of the exported FILE; required for verification")
     ap.add_argument("--verify-grace", type=int, default=30,
                     help="seconds to wait for the file to appear (default 30)")
-    a = ap.parse_args()
+    a = ap.parse_args(argv)
 
-    if a.cmd in ("export-config", "export-factory"):
-        for k in ("share_ip", "share_path", "file_name"):
-            if not getattr(a, k):
-                print(f"--{k.replace('_', '-')} required for {a.cmd}",
-                      file=sys.stderr)
-                return 4
-
-    a.password = resolve_password(a)
+    required = {"import": ("license",), "export-license": ("entitlement_id",),
+                "job-status": ("job",),
+                "export-config": ("share_ip", "share_path", "file_name"),
+                "export-factory": ("share_ip", "share_path", "file_name")}
+    for key in required.get(a.cmd, ()):
+        if not getattr(a, key):
+            ap.error(f"--{key.replace('_', '-')} required for {a.cmd}")
+    if a.wait < 0 or a.wait_interval <= 0 or a.verify_grace < 0:
+        ap.error("--wait and --verify-grace must be nonnegative; --wait-interval must be positive")
+    if a.tag and not re.fullmatch(r"[A-Za-z0-9]{1,7}", a.tag):
+        ap.error("--tag must contain 1-7 ASCII letters or digits")
+    if a.job and not re.fullmatch(r"JID_[A-Za-z0-9_]+", a.job):
+        ap.error("--job must be a JID_... identifier")
+    if a.file_name and (a.file_name in (".", "..") or any(c in a.file_name for c in "/\\\x00")):
+        ap.error("--file-name must be a file name, not a path")
     try:
+        a.host = normalize_host(a.host)
+        if a.license and a.cmd in ("check", "import"):
+            a._license_data = load_license(a)
+            if a.tag and a._license_data[1] != a.tag:
+                raise ValueError(f"license tag '{a._license_data[1]}' != expected '{a.tag}'")
+        a.password = resolve_password(a)
         configure_tls(a)
         return {
             "check": cmd_check, "import": cmd_import,
@@ -626,7 +833,17 @@ def main():
         print(f"error: {e}", file=sys.stderr)
         if e.rc in CURL_HINTS:
             print(f"hint: {CURL_HINTS[e.rc]}", file=sys.stderr)
-        return 3 if e.rc in (60, 90) else 2
+        if e.http_status is not None:
+            return 2 if e.http_status in (408, 429) or e.http_status >= 500 else 3
+        if e.rc in (2, 3, 4, 48, 58, 59, 77):
+            return 4
+        return 3 if e.rc in (60, 83, 90) else 2
+    except ProtocolError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 3
+    except (OSError, ValueError, UnicodeError, ET.ParseError, EOFError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 4
 
 
 if __name__ == "__main__":

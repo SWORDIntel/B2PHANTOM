@@ -1,15 +1,11 @@
 #!/usr/bin/env bash
-# setup-onboot.sh - install a ONE-TIME postboot job for the license import.
-#
-# After the tag-latch reboot, this job waits for your desktop session
-# (~60s), then pops a terminal that:
-#   1. waits for the iDRAC to re-latch the new service tag (Redfish SKU),
-#   2. imports licenses/License.xml via WSMAN once the tag matches,
-#   3. shows the result and removes itself (next boot is clean).
+# setup-onboot.sh - install the existing one-time user postboot job.
+# Runs without a desktop; with lingering it starts on a headless boot.
+# Successful completion removes the job. Failures retain it for inspection.
 #
 # Usage:
-#   scripts/setup-onboot.sh            install + enable (fires next boot)
-#   scripts/setup-onboot.sh --linger   also enable user lingering (headless boots)
+#   scripts/setup-onboot.sh            enable for the next user-manager start
+#   scripts/setup-onboot.sh --linger   also start the user manager at boot
 #   scripts/setup-onboot.sh --remove   remove the job
 set -euo pipefail
 
@@ -19,7 +15,7 @@ set -euo pipefail
 UNIT="idrac7-postboot.service"
 UNIT_DIR="$HOME/.config/systemd/user"
 UNIT_FILE="$UNIT_DIR/$UNIT"
-POSTBOOT="$(cd "$SCRIPTS_DIR" && pwd)/postboot-check.sh"
+POSTBOOT="$SCRIPTS_DIR/postboot-check.sh"
 
 WANT_LINGER=0
 WANT_REMOVE=0
@@ -32,49 +28,56 @@ while [[ $# -gt 0 ]]; do
 	shift
 done
 
+[[ "$(id -u)" -ne 0 ]] || die "run setup-onboot.sh as the user who will own the job, without sudo"
+systemctl --user show-environment >/dev/null 2>&1 \
+	|| die "systemd --user is unavailable; run this in the intended user's login session"
+
 if [[ "$WANT_REMOVE" -eq 1 ]]; then
 	systemctl --user disable "$UNIT" >/dev/null 2>&1 || true
-	rm -f "$UNIT_FILE"
+	rm -f -- "$UNIT_FILE"
+	systemctl --user daemon-reload
 	ok "removed $UNIT_FILE"
 	exit 0
 fi
 
 load_config
-
-# Preconditions: a user session systemd, a terminal emulator for the popup,
-# and the import script.
-# A user manager in any non-offline state (running/degraded/starting)
-# means systemd --user is alive. is-system-running exits 1 on 'degraded',
-# which is still a usable session - only 'offline' means no manager.
-USER_STATE="$(systemctl --user is-system-running 2>/dev/null || true)"
-[[ -n "$USER_STATE" && "$USER_STATE" != "offline" ]] \
-	|| die "systemd --user is not running (no desktop session?)"
-
-TERM_BIN="$(command -v xterm || command -v konsole || true)"
-[[ -n "$TERM_BIN" ]] || die "no terminal emulator found (xterm/konsole)"
-
 [[ -x "$POSTBOOT" ]] || die "missing $POSTBOOT"
 [[ -f "$SCRIPTS_DIR/import-license.py" ]] || die "missing import-license.py"
 [[ -f "$LICENSE_XML" ]] || die "missing license: $LICENSE_XML"
+umask 077
+prepare_state_dir "$LOG_DIR" || die "cannot prepare user postboot logs"
+PROBE="$(mktemp "$LOG_DIR/.postboot-write-test-XXXXXX")" \
+	|| die "cannot write user postboot logs; choose a writable LOG_DIR"
+rm -f -- "$PROBE"
+mkdir -p -- "$UNIT_DIR"
+[[ ! -L "$UNIT_FILE" ]] || die "unit path must not be a symlink: $UNIT_FILE"
 
-mkdir -p "$UNIT_DIR"
+# A quoted systemd argument must also escape specifiers and dollar expansion.
+systemd_arg() {
+	local value="$1"
+	[[ "$value" != *$'\n'* && "$value" != *$'\r'* ]] || die "unit paths must not contain line breaks"
+	value=${value//\\/\\\\}
+	value=${value//\"/\\\"}
+	value=${value//%/%%}
+	value=${value//\$/\$\$}
+	printf '"%s"' "$value"
+}
 
-# The unit starts at the graphical session and the wrapper waits for a
-# usable display (up to 10 min, then falls back to headless), fixing the
-# race where the display is not up yet when the unit fires.
+POSTBOOT_ARG="$(systemd_arg "$POSTBOOT")"
+CONFIG_ARG="$(systemd_arg "IDRAC7_CONF=$IDRAC7_CONF")"
 cat >"$UNIT_FILE" <<EOF
 [Unit]
 Description=iDRAC7 license postboot import (one-shot)
-After=graphical-session.target
-PartOf=graphical-session.target
 
 [Service]
 Type=oneshot
-ExecStart=$SCRIPTS_DIR/postboot-terminal.sh
-TimeoutSec=1800
+ExecStart=/usr/bin/env $CONFIG_ARG $POSTBOOT_ARG --as-service
+# The script bounds retries; request time also contributes to elapsed time.
+TimeoutStartSec=infinity
+TimeoutStopSec=30
 
 [Install]
-WantedBy=graphical-session.target
+WantedBy=default.target
 EOF
 
 systemctl --user daemon-reload
@@ -82,17 +85,16 @@ systemctl --user enable "$UNIT" >/dev/null 2>&1 \
 	|| die "failed to enable $UNIT"
 
 if [[ "$WANT_LINGER" -eq 1 ]]; then
-	if command -v loginctl >/dev/null 2>&1; then
-		loginctl enable-linger "$(id -un)"
-		ok "user lingering enabled (job survives headless boots)"
-	else
-		warn "loginctl not found - lingering not enabled"
-	fi
+	command -v loginctl >/dev/null 2>&1 || die "loginctl missing; user job is enabled but lingering is not"
+	loginctl enable-linger "$(id -un)" \
+		|| die "could not enable lingering; user job is enabled but will require login"
+	ok "user lingering enabled (the user manager can start at boot)"
 else
-	warn "no --linger: the job fires only when you log into the desktop"
+	warn "without lingering, the job starts when your user manager starts at login"
 fi
 
 ok "installed and enabled: $UNIT_FILE"
-ok "fires on the NEXT boot, ~${POSTBOOT_DELAY:-60}s after the desktop loads, in a $TERM_BIN window"
-ok "the unit disables and deletes itself when it finishes (one-shot)"
+info "starts after the next user-manager start; initial delay is ${POSTBOOT_DELAY}s"
+info "runs headless and logs to $LOG_DIR; no terminal emulator is required"
+info "only a successful import disables/removes the job; failures keep diagnostics"
 info "remove early with: $0 --remove"

@@ -3,36 +3,45 @@
 
 Real logic lives in idrac7-wsman.py (same package).
 
-TLS: idrac7-wsman.py verifies certificates by default, and the factory
-iDRAC7 cert is self-signed/expired. This wrapper pins the BMC's public key
-when config/pins/<host>.pin exists (created once with --trust-cert), and
-falls back to --insecure otherwise so the postboot job never dies on the
-cert. The pin, not a silent -k, is the trust anchor on boxes we manage.
+TLS: the caller's explicit CLI or environment policy is preserved. With no
+policy selected, an existing config/pins/<host>.pin is used; otherwise the
+client keeps its default certificate verification.
 """
+import os
 import subprocess
 import sys
-import os
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PIN_DIR = os.path.join(HERE, "..", "config", "pins")
 
 
 def host_arg(argv):
+    host = None
     for i, a in enumerate(argv):
         if a == "--host" and i + 1 < len(argv):
-            return argv[i + 1]
+            host = argv[i + 1]
         if a.startswith("--host="):
-            return a.split("=", 1)[1]
-    return None
+            host = a.split("=", 1)[1]
+    return host
 
 
 def tls_args(argv):
+    policy_flags = {"--cacert", "--pinned-pubkey", "--pin-cert", "--pin-file",
+                    "--trust-cert", "--insecure"}
+    if any(arg.split("=", 1)[0] in policy_flags for arg in argv):
+        return []
+    if any(os.environ.get(key, "").strip()
+           for key in ("IDRAC_TLS_PIN", "IDRAC_TLS_CACERT")):
+        return []
+    if os.environ.get("IDRAC_TLS_INSECURE", "").strip().lower() in ("1", "yes", "true", "on"):
+        return []
     host = host_arg(argv)
-    if host:
+    # Only a host name can select the conventional file, never a path.
+    if host and not any(c in host for c in ("/", "\\", "\x00")):
         pin = os.path.normpath(os.path.join(PIN_DIR, f"{host}.pin"))
-        if os.path.exists(pin):
+        if os.path.lexists(pin):
             return ["--pin-file", pin]
-    return ["--insecure"]
+    return []
 
 
 def main():

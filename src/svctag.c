@@ -19,7 +19,8 @@
  *   0 success
  *   1 usage / capability error
  *   2 library load failure
- *   3 tag write rejected by firmware
+ *   3 tag write rejected or readback mismatched
+ *   4 tag write returned success but readback is unavailable
  *
  * MUST run as root on the physical machine. The SMI write goes through
  * Dell's in-kernel dcdbas driver (/sys/devices/platform/dcdbas); /dev/mem
@@ -51,6 +52,13 @@ static get_tag_fn  g_get_tag = NULL;
 static set_tag_fn  g_set_tag = NULL;
 static free_str_fn g_free    = NULL;
 
+struct arguments {
+        const char *command;
+        const char *tag;
+};
+
+static int valid_tag(const char *t);
+
 static void usage(FILE *out, const char *prog)
 {
         fprintf(out,
@@ -59,7 +67,7 @@ static void usage(FILE *out, const char *prog)
           "       %s check [--lib PATH]\n"
           "\n"
           "  get    print the service tag currently in NVRAM\n"
-          "  set    write TAG to NVRAM (7 alnum chars)\n"
+          "  set    write TAG to NVRAM (1-7 alnum chars)\n"
           "  check  report library capability and current tag\n"
           "\n"
           "  --lib PATH   libsmbios_c.so.2 to load (default: $LIBSMBIOS_C_SO\n"
@@ -70,27 +78,79 @@ static void usage(FILE *out, const char *prog)
           prog, prog, prog, DEFAULT_LIB);
 }
 
-/* Parse flags; returns index of first positional arg, or -1 on error. */
-static int parse_flags(int argc, char **argv)
+/* Validate the entire invocation before loading any vendor code.
+ * Returns 0 for a command, 1 for help, and -1 for invalid arguments. */
+static int parse_args(int argc, char **argv, struct arguments *args)
 {
-        int i, first = -1;
+        int i, help = 0;
         for (i = 1; i < argc; i++) {
-                if (!strcmp(argv[i], "--lib")) {
-                        if (i + 1 >= argc) {
+                if (!strcmp(argv[i], "--lib") ||
+                    !strncmp(argv[i], "--lib=", 6)) {
+                        const char *path;
+                        if (g_libpath) {
+                                fprintf(stderr, "error: --lib specified more than once\n");
+                                return -1;
+                        }
+                        if (argv[i][5] == '=') {
+                                path = argv[i] + 6;
+                        } else if (i + 1 < argc && argv[i + 1][0] != '-') {
+                                path = argv[++i];
+                        } else {
                                 fprintf(stderr, "error: --lib needs a path\n");
                                 return -1;
                         }
-                        g_libpath = argv[++i];
-                } else if (!strncmp(argv[i], "--lib=", 6)) {
-                        g_libpath = argv[i] + 6;
+                        if (!*path) {
+                                fprintf(stderr, "error: --lib needs a nonempty path\n");
+                                return -1;
+                        }
+                        g_libpath = path;
                 } else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
-                        usage(stdout, argv[0]);
-                        exit(0);
-                } else if (argv[i][0] != '-' && first < 0) {
-                        first = i;
+                        help = 1;
+                } else if (argv[i][0] == '-') {
+                        fprintf(stderr, "error: unknown option \"%s\"\n", argv[i]);
+                        return -1;
+                } else if (!args->command) {
+                        args->command = argv[i];
+                } else if (!args->tag) {
+                        args->tag = argv[i];
+                } else {
+                        fprintf(stderr, "error: unexpected operand \"%s\"\n", argv[i]);
+                        return -1;
                 }
         }
-        return first;
+
+        if (help) {
+                if (argc != 2) {
+                        fprintf(stderr, "error: --help must be used alone\n");
+                        return -1;
+                }
+                return 1;
+        }
+        if (!args->command) {
+                fprintf(stderr, "error: a command is required\n");
+                return -1;
+        }
+        if (!strcmp(args->command, "get") || !strcmp(args->command, "check")) {
+                if (args->tag) {
+                        fprintf(stderr, "error: %s takes no operands\n", args->command);
+                        return -1;
+                }
+        } else if (!strcmp(args->command, "set")) {
+                if (!args->tag) {
+                        fprintf(stderr, "error: set needs a TAG argument\n");
+                        return -1;
+                }
+                if (!valid_tag(args->tag)) {
+                        fprintf(stderr,
+                                "error: \"%s\" is not a valid tag "
+                                "(1-%d alphanumeric chars)\n", args->tag, MAX_TAG_LEN);
+                        return -1;
+                }
+        } else {
+                fprintf(stderr, "error: unknown command \"%s\"\n", args->command);
+                return -1;
+        }
+        return 0;
 }
 
 static int load_lib(void)
@@ -116,6 +176,10 @@ static int load_lib(void)
                 fprintf(stderr, "hint: run scripts/build.sh first\n");
                 return 2;
         }
+        if (!S_ISREG(st.st_mode)) {
+                fprintf(stderr, "error: %s is not a regular file\n", g_libpath);
+                return 2;
+        }
 
         dlerror();
         g_handle = dlopen(g_libpath, RTLD_NOW | RTLD_LOCAL);
@@ -125,9 +189,19 @@ static int load_lib(void)
                 return 2;
         }
 
-        *(void **)(&g_get_tag) = dlsym(g_handle, "sysinfo_get_service_tag");
-        *(void **)(&g_set_tag) = dlsym(g_handle, "sysinfo_set_service_tag");
-        *(void **)(&g_free)    = dlsym(g_handle, "sysinfo_string_free");
+        /* On the supported POSIX target dlsym supplies function addresses.
+         * Copy their representation without aliasing a function pointer as
+         * void **; fail compilation on an incompatible pointer layout. */
+        void *symbol;
+        _Static_assert(sizeof g_get_tag == sizeof symbol, "unsupported function pointer size");
+        _Static_assert(sizeof g_set_tag == sizeof symbol, "unsupported function pointer size");
+        _Static_assert(sizeof g_free == sizeof symbol, "unsupported function pointer size");
+        symbol = dlsym(g_handle, "sysinfo_get_service_tag");
+        memcpy(&g_get_tag, &symbol, sizeof g_get_tag);
+        symbol = dlsym(g_handle, "sysinfo_set_service_tag");
+        memcpy(&g_set_tag, &symbol, sizeof g_set_tag);
+        symbol = dlsym(g_handle, "sysinfo_string_free");
+        memcpy(&g_free, &symbol, sizeof g_free);
 
         if (!g_get_tag) {
                 fprintf(stderr,
@@ -147,7 +221,10 @@ static int load_lib(void)
 
 static int valid_tag(const char *t)
 {
-        size_t n = strlen(t), i;
+        size_t n, i;
+        if (!t)
+                return 0;
+        n = strlen(t);
         if (n == 0 || n > MAX_TAG_LEN)
                 return 0;
         for (i = 0; i < n; i++)
@@ -158,6 +235,10 @@ static int valid_tag(const char *t)
 
 static char *get_tag(void)
 {
+        if (!g_get_tag) {
+                fprintf(stderr, "error: service tag getter is not loaded\n");
+                return NULL;
+        }
         char *tag = g_get_tag();
         if (!tag) {
                 if (geteuid() != 0)
@@ -239,7 +320,12 @@ static int cmd_set(const char *newtag)
 {
         char *before, *after;
         int rc;
+        set_tag_fn set_fn = g_set_tag;
 
+        if (!set_fn) {
+                fprintf(stderr, "error: service tag setter is not loaded\n");
+                return 2;
+        }
         if (!valid_tag(newtag)) {
                 fprintf(stderr,
                         "error: \"%s\" is not a valid tag "
@@ -254,7 +340,7 @@ static int cmd_set(const char *newtag)
                         g_free(before);
         }
 
-        rc = g_set_tag(newtag, NULL, NULL);
+        rc = set_fn(newtag, NULL, NULL);
         if (rc != 0) {
                 fprintf(stderr,
                         "error: firmware rejected the write (rc=%d)\n", rc);
@@ -266,8 +352,9 @@ static int cmd_set(const char *newtag)
         after = get_tag();
         if (!after) {
                 fprintf(stderr,
-                        "warn : write returned 0 but tag is unreadable\n");
-                return 0;
+                        "error: write returned 0 but readback is unavailable; "
+                        "final tag state is unknown\n");
+                return 4;
         }
 
         /* Compare before freeing: g_free releases the string we would read. */
@@ -289,14 +376,19 @@ static int cmd_set(const char *newtag)
 
 int main(int argc, char **argv)
 {
-        int first, rc;
-
-        first = parse_flags(argc, argv);
-        if (first < 0) {
-                usage(stderr, argv[0]);
+        if (argc < 1 || !argv || !argv[0]) {
+                usage(stderr, "svctag");
                 return 1;
         }
-        if (first < 0 || first >= argc) {
+        struct arguments args = { NULL, NULL };
+        int rc;
+
+        rc = parse_args(argc, argv, &args);
+        if (rc > 0) {
+                usage(stdout, argv[0]);
+                return 0;
+        }
+        if (rc < 0) {
                 usage(stderr, argv[0]);
                 return 1;
         }
@@ -305,21 +397,9 @@ int main(int argc, char **argv)
         if (rc)
                 return rc;
 
-        const char *cmd = argv[first];
-
-        if (!strcmp(cmd, "get"))
+        if (!strcmp(args.command, "get"))
                 return cmd_get();
-        if (!strcmp(cmd, "check"))
+        if (!strcmp(args.command, "check"))
                 return cmd_check();
-        if (!strcmp(cmd, "set")) {
-                if (first + 1 >= argc) {
-                        fprintf(stderr, "error: set needs a TAG argument\n");
-                        return 1;
-                }
-                return cmd_set(argv[first + 1]);
-        }
-
-        fprintf(stderr, "error: unknown command \"%s\"\n", cmd);
-        usage(stderr, argv[0]);
-        return 1;
+        return cmd_set(args.tag);
 }

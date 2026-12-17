@@ -14,7 +14,7 @@ established, and which knob actually moves.
 | iDRAC still shows the old tag | no POST since the write; `dmidecode` updates at POST, Redfish `SKU` too | reboot; if a warm reboot does not latch it, pull both power cords ~30 s |
 | import says `LIC008` | the licence binds a tag the BMC does not believe yet | wait for POST; `postboot-check.sh` retries ~10 min |
 | `curl: (60) … key too weak` | factory cert is RSA-1024 (and expired in 2021) | pin it: `--trust-cert --pin-file`, or `IDRAC_TLS_PIN` |
-| `curl: (90) … does not match pinned public key` | a different BMC, or the cert was replaced | re-capture the pin; pins are per-device |
+| `curl: (90) … does not match pinned public key` | a different BMC, or the cert was replaced | stop and verify the device identity and reason for replacement before explicitly updating its pin |
 | export job `SYS045` | the LC never reached the network — see below | check `DCIM_License.LicenseDescription` first |
 | export `ReturnValue=4096` then silence | `4096` is *queued*, not copied | `job-status --job JID_…` |
 | `LC062 … operation is already running` | one profile operation at a time, per BMC | wait for the previous job, then retry |
@@ -90,14 +90,19 @@ IDRAC_PASS=… scripts/idrac7-wsman.py import --host 169.254.0.1 \
     --pin-file config/idrac7.pin
 IDRAC_PASS=… scripts/idrac7-wsman.py export-config --host 169.254.0.1 \
     --user root --share-ip 192.168.1.91 --share-path /srv/idrac-export \
-    --file-name t320-idrac-config.xml --pin-file config/idrac7.pin
+    --file-name t320-idrac-config.xml --pin-file config/idrac7.pin \
+    --verify-path /srv/idrac-export/t320-idrac-config.xml
 ```
 
-Expected on success: `verified : /srv/idrac-export/… (N bytes, …)`, exit `0`.
+`--verify-path` must name the actual local exported file, including its filename.
+Exit `0` requires a completed job and a fresh, complete XML file with the
+expected configuration structure. These checks do not prove restorability.
 
 ### If it is licensed and it still fails
 
-Then it really is the share, and the usual causes are:
+Check the share and Lifecycle Controller state. The earlier captures
+established a pre-transfer failure for those runs; they do not make every
+later export error a share-permission problem. Common share issues include:
 
 - NFSv3 over **UDP**: the 12G NFS client is old. Modern `nfsd` may listen on
   TCP only. `rpcinfo -T udp <server> nfs 3` should say `ready and waiting`;
@@ -114,13 +119,18 @@ Then it really is the share, and the usual causes are:
 
 ## TLS, or: why `-sk` was never acceptable
 
-The factory certificate makes normal verification impossible, which pushes
-people to `curl -sk` and from there to writing a service tag to whatever
-answers on that address. Pinning replaces it without giving up identity:
+The expired, weak factory certificate observed on the test system fails
+normal verification. Disabling verification would send BMC credentials to an
+unauthenticated peer. A verified public-key pin can supply the required
+identity check instead. `--trust-cert` adopts and uses the presented key
+immediately, including for the authenticated request. Establish identity
+through a trusted channel before running it; the fingerprint output is not
+a confirmation prompt. `--pin-cert` accepts an independently checked
+certificate without this first-contact capture.
 
 ```bash
 scripts/idrac7-wsman.py check --host 169.254.0.1 --user root \
-    --trust-cert --pin-file config/idrac7.pin    # capture + print fingerprint
+    --trust-cert --pin-file config/idrac7.pin    # adopts key and authenticates immediately
 scripts/idrac7-wsman.py check --host 169.254.0.1 --user root \
     --pin-file config/idrac7.pin                 # every run after
 ```
@@ -152,8 +162,9 @@ reachable or not, NFS or CIFS — with no packets leaving the BMC. That points
 at the Lifecycle Controller's own state, most often after a defaults reset
 (the certificate regenerating is the fingerprint of one).
 
-The remedy is a **stock reflash** through the web UI plus a standby-rail
-power drain. A patched firmware image is not an option: the image is signed
-by Dell with a DSA key whose private half does not exist outside Dell, and
-the verifier rejects anything unverified. The evidence, the verifier's error
-codes and the tooling used to establish this: [firmware.md](firmware.md).
+The recovery approach investigated here uses a **stock signed image** and
+a standby-rail power drain, with an available vendor-supported update path.
+The recorded GUI failures mean a web-UI route cannot be assumed available on
+every affected machine. The traced firmware-verification paths reject an
+unverified image; the evidence and the scope of that analysis are recorded
+in [firmware.md](firmware.md).

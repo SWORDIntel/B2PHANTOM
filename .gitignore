@@ -4,6 +4,7 @@
 
 # local state (may contain credentials and the original tag)
 /config/idrac7.conf
+/config/vendor-sha256.txt
 /backups/
 /logs/
 exports/

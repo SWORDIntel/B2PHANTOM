@@ -1,14 +1,16 @@
-# Inside `firmimg.d7` — and why it can't be patched
+# Inside `firmimg.d7` — verification paths examined
 
 Notes from taking the iDRAC7 firmware apart: what's in it, how it's signed,
 what the update verifier actually checks, and the tooling that got there.
 Everything below was reproduced locally against the 2.65.65.65 image; no
 claim here is from a datasheet.
 
-**Short version:** the image is signed by Dell with a DSA key whose private
-half is not in the image, the verifier correctly rejects unverified packages,
-and patching is therefore closed — not because the trust root is strong (it's
-a keyring in a writable filesystem) but because the code checks its own flags.
+**Short version:** the examined image is signed by Dell with a DSA key whose
+private half was not found in the image. The traced verification paths reject
+unverified packages, including the caller's check of the verification flag.
+This conclusion is limited to the image and paths examined below; it is not
+a proof about every update path. Exact image hashes and raw tracing artifacts
+have not yet been retained in this repository.
 
 ## Layout
 
@@ -61,9 +63,9 @@ Consequences, in order of importance:
 
 1. **Any edit to the payload breaks the signature**, and the private key is not
    in the image (`secring.gpg` empty), not in any key corpus on hand, and
-   cannot be carried on a YubiKey — the key is **DSA-2048**, while the
-   OpenPGP applet implements RSA and ECC only. Signing is not "hard", it is
-   impossible without Dell's key.
+   cannot be carried on the YubiKey OpenPGP applet examined here — the key is
+   **DSA-2048**, while that applet supports RSA and ECC. Producing a signature
+   accepted under this Dell key requires its corresponding private key.
 2. Patching a squashfs and repacking is trivial; producing an image the BMC
    will accept is the entire problem.
 3. The trust anchor is nevertheless *shaped* badly: verification terminates in
@@ -177,11 +179,12 @@ without a pipe.
 
 - The update verifier holds on every path traced: signature root → gpg →
   out-param → caller's `0x4B`.
-- Patching the firmware requires Dell's DSA private key. It is not obtainable
-  from the image, and not storable on a YubiKey.
-- For a wedged Lifecycle Controller, the remedy is a **stock reflash** through
-  the web UI (signed image, accepted) plus a standby-rail power drain — not a
-  patched image.
+- A modified payload is not accepted by the traced signature-verification
+  path without a valid signature. No corresponding private key was found in
+  the examined image.
+- The recovery approach investigated uses a **stock signed image** plus a
+  standby-rail power drain. Choose an available vendor-supported update path;
+  the recorded GUI failures mean a web-UI route is not always available.
 
 If someone wants to continue this: the untraced frame is `SUS_process_update`
 at `0x3f6a0` (call site `0x407xx`), and the RSA path in `libvws.so.9.9.9`
