@@ -13,8 +13,11 @@ established, and which knob actually moves.
 | healthcheck: `dcdbas` missing | module not loaded | `modprobe dcdbas` |
 | iDRAC still shows the old tag | no POST since the write; `dmidecode` updates at POST, Redfish `SKU` too | reboot; if a warm reboot does not latch it, pull both power cords ~30 s |
 | import says `LIC008` | the licence binds a tag the BMC does not believe yet | wait for POST; `postboot-check.sh` retries ~10 min |
-| `curl: (60) … key too weak` | factory cert is RSA-1024 (and expired in 2021) | pin it: `--trust-cert --pin-file`, or `IDRAC_TLS_PIN` |
-| `curl: (90) … does not match pinned public key` | a different BMC, or the cert was replaced | stop and verify the device identity and reason for replacement before explicitly updating its pin |
+| `curl: (60)` / `(83)` … TLS verification failed | factory cert is RSA-1024 (expired in 2021) or issuer check failed | pin it: `--trust-cert --pin-file`, or supply `--cacert` / `IDRAC_TLS_PIN` |
+| `curl: (90)` … does not match pinned public key | a different BMC, or the cert was replaced | stop and verify the device identity and reason for replacement before explicitly updating its pin |
+| `build.sh` missing/invalid checksum manifest | fail-closed provenance gate active | supply independently authenticated digests via `config/vendor-sha256.txt` or `--checksum-file` |
+| `setup.sh` / `setup-onboot.sh` unwritable `LOG_DIR` or symlink refusal | prior root run left root-owned `logs/` or target is a symlink | run as the owning user and pick a user-writable `LOG_DIR` without symlinks |
+| `reset-playbook.sh restore` refuses non-TTY or remote IPMI args | recovery uses local KCS and ipmitool's `/dev/tty` prompt | run on a real controlling terminal and keep `IPMI_EXTRA_ARGS` empty or `-I open` |
 | export job `SYS045` | the LC never reached the network — see below | check `DCIM_License.LicenseDescription` first |
 | export `ReturnValue=4096` then silence | `4096` is *queued*, not copied | `job-status --job JID_…` |
 | `LC062 … operation is already running` | one profile operation at a time, per BMC | wait for the previous job, then retry |
@@ -145,8 +148,8 @@ idrac7-wsman.py check --host H --user U --pin-file P     # exits 2 if tag != exp
 # what does the LC think happened?
 #   DCIM_LCLogEntry  -> the lifecycle log (SYS057, USR0030, …)
 #   DCIM_License     -> LicenseDescription: Express or Enterprise
-# what is the BMC doing on the wire?
-sudo tcpdump -ni <iface> -w /tmp/idrac.pcap 'host <bmc-ip>'   # then read with -r
+# what is the BMC doing on the wire? (save captures to a durable directory)
+sudo tcpdump -ni <iface> -w logs/idrac.pcap 'host <bmc-ip>'   # then read with -r
 ```
 
 Two habits worth keeping: correlate by `RecordID`/`CreationTimeStamp`, not by

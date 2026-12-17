@@ -44,13 +44,14 @@ digests; a missing or incomplete manifest stops the build before package
 installation or downloads. Both local files are gitignored.
 
 ```bash
-./setup.sh              # run as the desktop user; privileged steps use sudo
+./setup.sh              # run as the normal user; hardware steps use sudo
 
 # manual path:
+./scripts/build.sh --check-deps    # inspect required/optional tools without changes
 ./scripts/build.sh                 # trusted manifest + deps + verified RPMs + compile
 sudo ./scripts/healthcheck.sh      # read-only prerequisite checks
 sudo ./scripts/unlock.sh           # backup tag -> write -> verify
-./scripts/setup-onboot.sh          # arm one-shot postboot job
+./scripts/setup-onboot.sh          # arm one-shot postboot job (--linger for boot start, --remove to disarm)
 sudo systemctl reboot              # iDRAC re-latches the tag at POST
 ```
 
@@ -66,13 +67,17 @@ and removes the job. A failure retains the unit and diagnostics.
 
 | Part | Job |
 | --- | --- |
-| `svctag` | read/write the service tag via `dlopen`'d libsmbios |
-| `build.sh` | validates a trusted checksum manifest, verifies cached/downloaded RPMs, checks the required symbol, compiles |
+| `setup.sh` | interactive whiptail/text guide gating build -> healthcheck -> unlock -> postboot job |
+| `svctag` | read/write/check the service tag via `dlopen`'d libsmbios (exits `4` if readback is unavailable after write) |
+| `build.sh` | validates a trusted checksum manifest, verifies cached/downloaded RPMs, checks the required symbol, compiles; `--check-deps` / `--no-deps` / `--checksum-file` |
 | `healthcheck.sh` | root, platform, `dcdbas`, `/dev/mem`, TLS and tag checks; checks for a signature marker, not cryptographic validity |
 | `unlock.sh` | fails closed on healthcheck; backs up tag to `backups/`, writes, resets iDRAC, verifies |
-| `setup-onboot.sh` | user service on `default.target`; headless logging, bounded retries, removal only after success |
+| `setup-onboot.sh` | installs user service on `default.target` (with `--linger` / `--remove`); refuses symlinked unit targets |
+| `postboot-check.sh` | headless bounded retry runner with private logs; removes the user unit only after import succeeds |
+| `postboot-terminal.sh` | optional display-session terminal wrapper around `postboot-check.sh` with headless fallback |
 | `idrac7-wsman.py` | remote WSMAN client: check / import / export-license / export-config / export-factory / job-status |
-| `reset-playbook.sh` | preflight + post-wipe restore over the host's KCS interface |
+| `import-license.py` | thin compatibility wrapper for `idrac7-wsman.py` used by `postboot-check.sh` |
+| `reset-playbook.sh` | preflight + post-wipe restore over the host's local KCS interface (`-I open`) |
 
 ### Remote control (WSMAN) — no console, no chroot
 
@@ -177,16 +182,20 @@ If a warm reboot doesn't latch it: power off, pull both power cords ~30 s
 ## configuration
 
 Copy `config/idrac7.conf.example` → `config/idrac7.conf`, `chmod 600`.
-The template leaves the password empty; keys: `IDRAC_HOST`, `IDRAC_USER`,
-`IDRAC_PASS`, `IDRAC_TLS_PIN`, `IDRAC_TLS_CACERT`, `IDRAC_TLS_INSECURE`,
-`LICENSE_XML`, `IPMITOOL`, `IPMI_EXTRA_ARGS`, `IDRAC_RESET`,
-`POSTBOOT_DELAY`, `POSTBOOT_RETRIES`, `POSTBOOT_RETRY_SLEEP`.
-`IDRAC_TLS_PIN` takes either a `sha256//...` value or a file holding one.
-Without a pin or custom CA, clients use normal certificate verification.
-Certificate validation errors and pin mismatches fail the healthcheck gate.
-`IDRAC_TLS_INSECURE=yes` is an explicit opt-out; it emits a warning.
-The compatibility importer preserves the caller's TLS policy and only uses
-`config/pins/<host>.pin` as a fallback when no trust option was selected.
+The template leaves the password empty; keys: `LICENSE_XML`, `NEW_SERVICE_TAG`,
+`IDRAC_HOST`, `IDRAC_USER`, `IDRAC_PASS`, `IDRAC_TLS_PIN`, `IDRAC_TLS_CACERT`,
+`IDRAC_TLS_INSECURE`, `IDRAC_IP_SOURCE`, `IDRAC_IP_ADDR`, `IDRAC_NETMASK`,
+`IDRAC_GATEWAY`, `IDRAC_NIC`, `IPMITOOL`, `IPMI_EXTRA_ARGS`,
+`POSTBOOT_DELAY`, `POSTBOOT_RETRIES`, `POSTBOOT_RETRY_SLEEP`, `IDRAC_RESET`,
+`IDRAC_RESET_WAIT`, `BACKUP_DIR`, `LOG_DIR`, and `STRICT_TAG_MATCH`.
+`IDRAC_TLS_PIN` takes either a `sha256//...` value or a regular readable file
+containing exactly one `sha256//...` pin line. `IDRAC_TLS_CACERT` must be a
+regular readable file. Without a pin or custom CA, clients use normal
+certificate verification. Certificate validation errors and pin mismatches fail
+the healthcheck gate. `IDRAC_TLS_INSECURE=yes` is an explicit opt-out; it
+emits a warning (a supplied pin still applies). The compatibility importer
+preserves the caller's TLS policy and only uses `config/pins/<host>.pin` as a
+fallback when no trust option was selected.
 
 ## restoring
 
@@ -194,26 +203,38 @@ The compatibility importer preserves the caller's TLS policy and only uses
 private backup in `BACKUP_DIR` before invoking a write. `--dry-run` ends
 before creating a backup or changing hardware. The raw `svctag` binary has
 no backup facility: retain the recorded original value before using it
-directly. A failed or unreadable post-write verification is reported as a
-failure, even when the vendor setter itself reported success.
+directly. `--lib` (or `LIBSMBIOS_C_SO`, defaulting to
+`vendor/usr/lib64/libsmbios_c.so.2`) must contain a path separator and point
+to a regular file; non-regular targets (directories, FIFOs) are rejected
+before `dlopen`. A failed or unreadable post-write verification is reported
+as a failure (exit `3` on mismatch/rejection, exit `4` when readback is
+unavailable), even when the vendor setter itself reported success.
 
 ## files
 
 ```
 B2PHANTOM/
-├── setup.sh                   TUI guide
-├── svctag                     compiled binary (gitignored)
-├── src/svctag.c               dlopen + get/set, ~300 lines
-├── scripts/{build,common,healthcheck,unlock,setup-onboot,postboot-check}.sh
-├── scripts/idrac7-wsman.py    remote WSMAN client (docs/wsman.md)
-├── scripts/import-license.py  thin wrapper kept for postboot-check.sh
+├── setup.sh                         TUI/text guide
+├── svctag                           compiled binary (gitignored)
+├── src/svctag.c                     dlopen + get/set/check, ~390 lines
+├── scripts/
+│   ├── build.sh                     manifest + RPM SHA-256 + compile
+│   ├── common.sh                    config, TLS, backup, XML helpers
+│   ├── healthcheck.sh               read-only prerequisite gate
+│   ├── unlock.sh                    backup -> NVRAM tag write -> verify
+│   ├── setup-onboot.sh              systemd --user unit installer
+│   ├── postboot-check.sh            headless bounded retry runner
+│   ├── postboot-terminal.sh         optional display terminal wrapper
+│   ├── reset-playbook.sh            local KCS preflight + restore
+│   ├── idrac7-wsman.py              remote WSMAN client (docs/wsman.md)
+│   └── import-license.py            thin wrapper kept for postboot-check.sh
 ├── docs/{wsman,troubleshooting,firmware}.md
 ├── docs/audit-remediation-2026-12-16.md
 ├── config/idrac7.conf.example
 ├── config/vendor-sha256.txt.example
 ├── licenses/License.xml
 ├── tests/test_{wsman,shell,native_build}.py
-└── vendor/ backups/ logs/     all gitignored
+└── vendor/ backups/ logs/ exports/ recovery/ config/{idrac7.conf,vendor-sha256.txt,*.pin,pins/}  all gitignored
 ```
 
 ## troubleshooting
@@ -249,7 +270,7 @@ disables SSH, and an i-button restart is not a factory-default reset.
 
 | Additional symptom | Check |
 | --- | --- |
-| curl rc=60 / `key too weak` | factory RSA-1024 cert — pin it (`--trust-cert --pin-file`) |
+| curl rc=60 / rc=83 / `key too weak` | factory RSA-1024 cert or unverified issuer — pin it (`--trust-cert --pin-file`) or supply `--cacert` |
 | curl rc=90 | key mismatch: establish why the identity changed before explicitly replacing the pin |
 | export `SYS045` | the LC never reached the network; check `DCIM_License` — network-share SCP export wants Enterprise |
 | export `4096` then silence | `4096` is *queued*; `job-status --job JID_…` |
@@ -260,16 +281,28 @@ that produce the evidence.
 
 ## validation
 
-The audit fixes have an offline regression suite:
+The audit fixes and qualification pass have an offline regression suite
+(67 tests: 26 Python, 25 shell, 16 native/build) and static/lint checks:
 
 ```bash
 python3 -m unittest discover -s tests -v
+for f in setup.sh scripts/*.sh; do bash -n "$f" || exit 1; done
+shellcheck -x -P scripts setup.sh scripts/*.sh
+gcc -std=c11 -O2 -Wall -Wextra -Wpedantic -Wstrict-aliasing=2 -Werror -fanalyzer -c src/svctag.c -o /dev/null
+clang -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror --analyze src/svctag.c -o /dev/null
+ruff check scripts/*.py tests/*.py
+git diff --check
 ```
 
-It covers parsing, trust policy, failure propagation and mocked shell
-integration. It does not qualify hardware writes, real vendor libraries,
-reboots, controller restoration or firmware compatibility. The audit
-finding dispositions and remaining prerequisites are recorded in
+It covers parsing, trust policy, failure propagation, ASan/UBSan offline
+native checks, `systemd-analyze verify` on generated inert units, and mocked
+shell integration. It does not qualify hardware writes, real vendor
+libraries, reboots, controller restoration or firmware compatibility. Publisher
+provenance for the historical Dell RPMs also remains unestablished (repo HTTPS
+probes timed out; cached 2013 `V3 DSA/SHA1` signatures lack a trusted key and
+are rejected by Debian 13 crypto policy), so the fail-closed SHA-256 manifest
+gate remains enforced. The audit finding dispositions and remaining
+prerequisites are recorded in
 [the remediation record](docs/audit-remediation-2026-12-16.md).
 
 ### Earlier reported hardware observations

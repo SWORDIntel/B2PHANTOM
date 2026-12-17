@@ -24,9 +24,14 @@ are not a guarantee that other firmware versions accept the same inputs.
 
 NFS is `--share-type nfs` (the default); CIFS is `--share-type cifs`. Both
 take `--share-ip`, `--share-path` (the export path exactly, no trailing
-slash), and `--file-name`. An export can only return verified success when
-`--verify-path` explicitly names the local exported file on the actual
-mapping of that remote share, including its filename.
+slash), and `--file-name` (a bare filename with no path separators or `.`/`..`).
+An export can only return verified success when `--verify-path` explicitly
+names the local exported file on the actual mapping of that remote share,
+including its filename. `--wait` defaults to `900` seconds, `--wait-interval`
+to `10` seconds, and `--verify-grace` to `30` seconds. `--host` accepts a
+hostname or IPv4/IPv6 address with optional port and rejects whitespace,
+control characters, `/\?#@`, and leading-dash hostnames. `--tag` must be 1–7
+ASCII alphanumeric characters and `--job` must match `JID_...`.
 
 ## TLS: the certificate from 2011
 
@@ -71,12 +76,15 @@ scripts/idrac7-wsman.py check --host 169.254.0.1 --user root \
 | `--cacert ca.pem` | a real chain — needs a valid cert installed in the BMC |
 | `--insecure` | nothing; it says so on stderr, in words |
 
-The shell side follows the same policy through `idrac_curl()` in
-`scripts/common.sh`, driven by `IDRAC_TLS_PIN` (a `sha256//…` literal or a
-file), `IDRAC_TLS_CACERT`, and `IDRAC_TLS_INSECURE`. The Python client also
-resolves a pin file supplied through `IDRAC_TLS_PIN`; it does not pass its
-pathname to curl as if it were a hash. Malformed trust material, certificate
-verification errors and pin mismatches stop the affected check.
+The shell side follows the same policy through `idrac_curl()` and
+`idrac_pin()` in `scripts/common.sh`, driven by `IDRAC_TLS_PIN` (a
+`sha256//…` literal or a regular readable file holding one pin line),
+`IDRAC_TLS_CACERT` (a regular readable file), and `IDRAC_TLS_INSECURE`. The
+Python client also resolves a pin file supplied through `IDRAC_TLS_PIN`; it
+does not pass its pathname to curl as if it were a hash. Malformed trust
+material, certificate verification errors (`rc=60`, `rc=83`) and pin
+mismatches (`rc=90`) stop the affected check as non-retryable failures (`3` in
+Python, `check_fail` in `healthcheck.sh`). Configuration/file errors return `4`.
 
 The compatibility `import-license.py` wrapper preserves explicit CLI and
 environment trust settings. When none selects a trust policy, it can use an
@@ -202,13 +210,14 @@ Those earlier runs were not repeated during the audit fixes.
 
 ## Current offline regression tests
 
-Run `python3 -m unittest discover -s tests -v` from the repository root.
+Run `python3 -m unittest discover -s tests -v` and
+`ruff check scripts/*.py tests/*.py` from the repository root.
 The client tests use synthetic XML and blocked or substituted transport
 entry points to check trust-policy precedence, pin-file handling, exact
-license bindings, XML serialization, export structure and CLI status codes.
-They do not authenticate to a BMC or establish firmware compatibility. See
-[the remediation record](audit-remediation-2026-12-16.md) for the executed
-checks and remaining prerequisites.
+license bindings, XML serialization, export structure, hostname validation,
+and CLI status codes. They do not authenticate to a BMC or establish firmware
+compatibility. See [the remediation record](audit-remediation-2026-12-16.md)
+for the executed checks and remaining prerequisites.
 
 ## Method notes, for the next person
 
