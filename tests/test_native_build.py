@@ -7,12 +7,11 @@ build/network/package-manager commands are replaced by fail-closed stubs.
 
 import hashlib
 import os
-from pathlib import Path
 import shutil
 import subprocess
 import tempfile
 import unittest
-
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 BASH = shutil.which("bash")
@@ -100,6 +99,42 @@ class NativeArgumentTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertIn("cannot stat", result.stderr)
                 self.assertNotIn("dlopen", result.stderr)
+
+    def test_non_regular_library_path_is_rejected_before_dlopen(self):
+        lib_dir = self.work / "dir.so"
+        lib_dir.mkdir(exist_ok=True)
+        fifo = self.work / "fifo.so"
+        if not fifo.exists():
+            os.mkfifo(fifo)
+        for path in (lib_dir, fifo):
+            with self.subTest(path=path):
+                result = self.run_native("get", "--lib", str(path))
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("not a regular file", result.stderr)
+                self.assertNotIn("dlopen", result.stderr)
+
+    def test_sanitized_native_binary_handles_offline_paths(self):
+        san_bin = self.work / "svctag-san"
+        build = subprocess.run(
+            [GCC, "-std=c11", "-O1", "-g", "-Wall", "-Wextra", "-Wpedantic",
+             "-Werror", "-fsanitize=address,undefined", "-o", str(san_bin),
+             str(ROOT / "src/svctag.c"), "-ldl"],
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+        if build.returncode != 0:
+            self.skipTest(f"ASan/UBSan runtime not available: {build.stderr}")
+        env = os.environ.copy()
+        for name in ("LD_PRELOAD", "LD_AUDIT", "LD_LIBRARY_PATH"):
+            env.pop(name, None)
+        env["LIBSMBIOS_C_SO"] = str(self.absent_library)
+        for args, expected_rc in ((("--help",), 0), (("set", "BAD!TAG"), 1),
+                                  (("get", "--lib", str(self.absent_library)), 2)):
+            with self.subTest(args=args):
+                res = subprocess.run(
+                    [str(san_bin), *args], cwd=self.runtime, env=env,
+                    capture_output=True, text=True, timeout=10, check=False,
+                )
+                self.assertEqual(res.returncode, expected_rc, res.stderr)
 
 
 @unittest.skipUnless(BASH and SHA256SUM, "bash and sha256sum are required")

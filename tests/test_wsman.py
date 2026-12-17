@@ -5,14 +5,14 @@ import contextlib
 import importlib.util
 import io
 import os
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
-from types import SimpleNamespace
 import unittest
-from unittest import mock
 import xml.etree.ElementTree as ET
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
@@ -36,13 +36,15 @@ QUEUED = '<r><ReturnValue>4096</ReturnValue><Job><Selector Name="InstanceID">JID
 
 
 def arguments(**changes):
-    values = dict(host="bmc.example", user="operator", password="unused-test-value",
-                  pinned_pubkey=None, pin_cert=None, pin_file=None, trust_cert=False,
-                  cacert=None, insecure=False, tag=None, license=None,
-                  share_type="nfs", share_ip="192.0.2.10", share_path="/srv/export",
-                  file_name="example.xml", verify_path=None, verify_grace=0,
-                  no_wait=False, wait=5, wait_interval=1, entitlement_id=None,
-                  out=None, job=None)
+    values = {
+        "host": "bmc.example", "user": "operator", "password": "unused-test-value",
+        "pinned_pubkey": None, "pin_cert": None, "pin_file": None, "trust_cert": False,
+        "cacert": None, "insecure": False, "tag": None, "license": None,
+        "share_type": "nfs", "share_ip": "192.0.2.10", "share_path": "/srv/export",
+        "file_name": "example.xml", "verify_path": None, "verify_grace": 0,
+        "no_wait": False, "wait": 5, "wait_interval": 1, "entitlement_id": None,
+        "out": None, "job": None,
+    }
     values.update(changes)
     return SimpleNamespace(**values)
 
@@ -93,7 +95,7 @@ class OfflineChecks(unittest.TestCase):
                 with self.subTest(flag=flag):
                     self.assertEqual(wrapper.tls_args(["--host", "bmc.example", flag]), [])
             for key, value in (("IDRAC_TLS_PIN", PIN), ("IDRAC_TLS_CACERT", "ca.pem"),
-                               ("IDRAC_TLS_INSECURE", "yes")):
+                               ("IDRAC_TLS_INSECURE", "yes"), ("IDRAC_TLS_INSECURE", " yes ")):
                 with self.subTest(key=key), mock.patch.dict(os.environ, {key: value}):
                     self.assertEqual(wrapper.tls_args(["--host", "bmc.example"]), [])
 
@@ -143,9 +145,9 @@ class OfflineChecks(unittest.TestCase):
                     '<LicenseClass><ServiceTag>A1B2C3D</ServiceTag></LicenseClass>',
                     LICENSE.replace('A1B2C3D', ''), LICENSE[:-5])
         for document in fixtures:
-            with self.subTest(document=document):
-                with self.assertRaises((ValueError, ET.ParseError)):
-                    wsman.license_tag(document)
+            with self.subTest(document=document), \
+                    self.assertRaises((ValueError, ET.ParseError)):
+                wsman.license_tag(document)
 
     def test_check_preserves_expected_tag_and_reports_mismatch(self):
         path = self.write("license.xml", LICENSE)
@@ -288,6 +290,7 @@ class OfflineChecks(unittest.TestCase):
             for error, expected in ((FileNotFoundError("missing executable"), 4),
                                     (wsman.ProtocolError("bad response"), 3),
                                     (wsman.CurlError(60, "certificate mismatch"), 3),
+                                    (wsman.CurlError(83, "issuer check failed"), 3),
                                     (wsman.CurlError(77, "unreadable CA file"), 4),
                                     (wsman.CurlError(28, "timeout"), 2),
                                     (wsman.CurlError(22, "HTTP 401", 401), 3),
@@ -299,9 +302,9 @@ class OfflineChecks(unittest.TestCase):
         options = arguments(entitlement_id="example", out=str(self.temp / "license-out.xml"))
         for encoded in ("not base64", base64.b64encode(b"<unrelated/>").decode()):
             reply = f"<r><ReturnValue>0</ReturnValue><LicenseFile>{encoded}</LicenseFile></r>"
-            with self.subTest(encoded=encoded), mock.patch.object(wsman, "wsman_invoke", return_value=reply):
-                with self.assertRaises(wsman.ProtocolError):
-                    wsman.cmd_export_license(options)
+            with self.subTest(encoded=encoded), mock.patch.object(wsman, "wsman_invoke", return_value=reply), \
+                    self.assertRaises(wsman.ProtocolError):
+                wsman.cmd_export_license(options)
             self.assertFalse(Path(options.out).exists())
         encoded = base64.b64encode(LICENSE.encode()).decode()
         reply = f'<r xmlns:x="urn:example"><ReturnValue>0</ReturnValue><x:LicenseFile>{encoded}</x:LicenseFile></r>'
@@ -313,7 +316,8 @@ class OfflineChecks(unittest.TestCase):
         for host in ("bmc.example", "192.0.2.1", "bmc.example:8443", "[2001:db8::1]:8443"):
             self.assertEqual(wsman.normalize_host(host), host)
         self.assertEqual(wsman.normalize_host("2001:db8::1"), "[2001:db8::1]")
-        for host in ("https://bmc.example", "bmc.example/path", "operator@bmc.example", "bmc.example:70000"):
+        for host in ("https://bmc.example", "bmc.example/path", "operator@bmc.example",
+                     "bmc.example:70000", "-bmc.example"):
             with self.assertRaises(ValueError):
                 wsman.normalize_host(host)
 
@@ -336,9 +340,9 @@ class OfflineChecks(unittest.TestCase):
         self.assertIn("test-secret", runner.call_args.kwargs["input"])
         self.assertEqual(runner.call_args.kwargs["timeout"], 7)
         result.stdout = "unauthorised\n401"
-        with mock.patch.object(subprocess, "run", return_value=result):
-            with self.assertRaises(wsman.CurlError) as error:
-                wsman.curl("bmc.example", "operator", "test-secret", "https://bmc.example/redfish")
+        with mock.patch.object(subprocess, "run", return_value=result), \
+                self.assertRaises(wsman.CurlError) as error:
+            wsman.curl("bmc.example", "operator", "test-secret", "https://bmc.example/redfish")
         self.assertEqual(error.exception.http_status, 401)
 
 

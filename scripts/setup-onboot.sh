@@ -50,6 +50,7 @@ PROBE="$(mktemp "$LOG_DIR/.postboot-write-test-XXXXXX")" \
 	|| die "cannot write user postboot logs; choose a writable LOG_DIR"
 rm -f -- "$PROBE"
 mkdir -p -- "$UNIT_DIR"
+[[ ! -L "$UNIT_FILE" ]] || die "unit path must not be a symlink: $UNIT_FILE"
 
 # A quoted systemd argument must also escape specifiers and dollar expansion.
 systemd_arg() {

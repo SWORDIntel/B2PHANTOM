@@ -166,7 +166,7 @@ def die(msg, code=4):
 def _openssl(args, data):
     try:
         r = subprocess.run(["openssl", *args], input=data, capture_output=True,
-                           timeout=30)
+                           timeout=30, check=False)
     except subprocess.TimeoutExpired:
         die("openssl certificate processing timed out")
     if r.returncode != 0:
@@ -205,11 +205,12 @@ def fetch_peer_cert(host, port=443):
     except ValueError:
         cmd += ["-servername", name]
     try:
-        r = subprocess.run(cmd, input=b"", capture_output=True, timeout=60)
+        r = subprocess.run(cmd, input=b"", capture_output=True, timeout=60,
+                           check=False)
     except (OSError, subprocess.TimeoutExpired) as e:
         die(f"could not run openssl s_client against {host}:{port}: {e}")
     m = re.search(rb"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----",
-                  r.stdout, re.S)
+                  r.stdout, re.DOTALL)
     if not m:
         die(f"could not read the iDRAC certificate from {host}:{port}\n"
             f"{r.stderr.decode(errors='replace').strip()}")
@@ -343,7 +344,7 @@ def curl(host, user, password, url, data=None, headers=None, timeout=120):
     conf = f'user = "{cfg_escape(user + ":" + password)}"\n'
     try:
         r = subprocess.run(cmd, input=conf, capture_output=True, text=True,
-                           timeout=timeout + 5)
+                           timeout=timeout + 5, check=False)
     except subprocess.TimeoutExpired as e:
         raise CurlError(28, f"{url}: curl process timed out") from e
     if r.returncode != 0:
@@ -755,7 +756,7 @@ def normalize_host(host):
     except ValueError:
         pass
     endpoint = urlsplit("https://" + host)
-    if not endpoint.hostname or endpoint.port == 0:
+    if not endpoint.hostname or endpoint.hostname.startswith("-") or endpoint.port == 0:
         raise ValueError("--host must have a valid hostname/IP address and port")
     return host
 
@@ -836,7 +837,7 @@ def main(argv=None):
             return 2 if e.http_status in (408, 429) or e.http_status >= 500 else 3
         if e.rc in (2, 3, 4, 48, 58, 59, 77):
             return 4
-        return 3 if e.rc in (60, 90) else 2
+        return 3 if e.rc in (60, 83, 90) else 2
     except ProtocolError as e:
         print(f"error: {e}", file=sys.stderr)
         return 3

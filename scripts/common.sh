@@ -53,7 +53,7 @@ check_warn() {
 }
 
 # --------------------------------------------------------------- config ----
-# shellcheck disable=SC1090
+# shellcheck disable=SC1090,SC2120
 load_config() {
 	local f="${1:-$IDRAC7_CONF}"
 	if [[ ! -f "$f" ]]; then
@@ -74,6 +74,7 @@ load_config() {
 	# shellcheck disable=SC2034
 	LICENSE_XML="licenses/License.xml"
 	NEW_SERVICE_TAG=""
+	# shellcheck disable=SC2034
 	IDRAC_HOST="169.254.0.1"
 	IDRAC_USER="root"
 	IDRAC_PASS=""
@@ -82,10 +83,13 @@ load_config() {
 	IDRAC_TLS_INSECURE="no"
 	IPMITOOL=""
 	IPMI_EXTRA_ARGS=""
+	# shellcheck disable=SC2034
 	IDRAC_RESET="cold"
+	# shellcheck disable=SC2034
 	IDRAC_RESET_WAIT="240"
 	BACKUP_DIR="backups"
 	LOG_DIR="logs"
+	# shellcheck disable=SC2034
 	STRICT_TAG_MATCH="yes"
 	# Env-overridable: an exported value wins over the default, and the
 	# config file (sourced below) can still override both.
@@ -155,12 +159,22 @@ idrac_pin() {
 	IDRAC_PIN_VALUE="${IDRAC_TLS_PIN:-}"
 	[[ -z "$IDRAC_PIN_VALUE" ]] && return 0
 	if [[ "$IDRAC_PIN_VALUE" != sha256//* ]]; then
-		[[ -r "$IDRAC_PIN_VALUE" ]] \
+		[[ -f "$IDRAC_PIN_VALUE" && -r "$IDRAC_PIN_VALUE" ]] \
 			|| die "IDRAC_TLS_PIN=$IDRAC_PIN_VALUE is not a pin and not a readable file"
-		IDRAC_PIN_VALUE="$(sed -n 's/^[[:space:]]*\(sha256\/\/[^[:space:]]*\).*/\1/p' \
-			"$IDRAC_TLS_PIN" | head -1)"
-		[[ -n "$IDRAC_PIN_VALUE" ]] \
-			|| die "no sha256// pin in $IDRAC_TLS_PIN (capture one with: idrac7-wsman.py check --trust-cert --pin-file FILE)"
+		local line trimmed pin_file="$IDRAC_PIN_VALUE"
+		local -a pins=()
+		while IFS= read -r line || [[ -n "$line" ]]; do
+			line="${line%$'\r'}"
+			trimmed="${line#"${line%%[![:space:]]*}"}"
+			trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
+			[[ -z "$trimmed" || "$trimmed" == \#* ]] && continue
+			pins+=("$trimmed")
+		done < "$pin_file"
+		[[ "${#pins[@]}" -eq 1 ]] \
+			|| die "$pin_file must contain exactly one sha256// pin line"
+		[[ "${pins[0]}" == sha256//* && "${pins[0]}" != *[[:space:]]* ]] \
+			|| die "invalid sha256// pin in $pin_file (capture one with: idrac7-wsman.py check --trust-cert --pin-file FILE)"
+		IDRAC_PIN_VALUE="${pins[0]}"
 	fi
 }
 
@@ -174,7 +188,7 @@ idrac_curl() {
 		[[ -n "$IDRAC_PIN_VALUE" ]] && tls+=(--pinnedpubkey "$IDRAC_PIN_VALUE")
 	else
 		if [[ -n "${IDRAC_TLS_CACERT:-}" ]]; then
-			[[ -r "$IDRAC_TLS_CACERT" ]] \
+			[[ -f "$IDRAC_TLS_CACERT" && -r "$IDRAC_TLS_CACERT" ]] \
 				|| die "IDRAC_TLS_CACERT=$IDRAC_TLS_CACERT is not readable"
 			tls+=(--cacert "$IDRAC_TLS_CACERT")
 		fi

@@ -94,7 +94,7 @@ if [[ "$RC" -eq 0 && "$AS_SERVICE" -eq 1 && "$NO_UNINSTALL" -eq 0 ]]; then
 	if systemctl --user disable "$UNIT" >/dev/null 2>&1; then
 		log "disabled $UNIT (completed successfully)"
 		rm -f -- "$UNIT_FILE"
-		systemctl --user daemon-reload
+		systemctl --user daemon-reload || warn "import completed and $UNIT disabled, but daemon-reload failed"
 	else
 		warn "import completed but could not disable $UNIT; remove it with setup-onboot.sh --remove"
 	fi

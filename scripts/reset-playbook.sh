@@ -34,8 +34,9 @@ need_ipmitool() {
 require_password_terminal() {
 	# ipmitool 1.8.19 ipmi_user_password(argc == 3) calls getpass twice.
 	# getpass uses /dev/tty; piping a configured password is not equivalent.
-	[[ -t 0 ]] && ( : </dev/tty ) 2>/dev/null \
-		|| die "restore requires an interactive controlling terminal for ipmitool's password prompt; no settings changed"
+	if ! [[ -t 0 ]] || ! ( : </dev/tty ) 2>/dev/null; then
+		die "restore requires an interactive controlling terminal for ipmitool's password prompt; no settings changed"
+	fi
 }
 
 # ------------------------------------------------------------- preflight ---
@@ -47,7 +48,7 @@ preflight() {
 	ipmi delloem lan get 2>/dev/null | sed -n '1,4s/^/  NIC selection: /p'
 
 	step "Network plan"
-	ipmi lan print 1 2>/dev/null | grep -E 'IP Address Source|IP Address ' | sed 's/^/  /'
+	ipmi lan print 1 2>/dev/null | grep -E 'IP Address Source|IP Address ' | sed 's/^/  /' || true
 	ipmi lan print 2 2>/dev/null | grep -E 'IP Address Source|IP Address ' | sed 's/^/  /' || true
 
 	step "Checks"
@@ -96,9 +97,11 @@ restore() {
 	fi
 	info "Enter the desired BMC password twice at ipmitool's prompt."
 	info "Keep IDRAC_PASS in your private config consistent with the password you enter."
-	ipmi user set password "$UIDX" \
-		&& ok "user $UIDX password set through the terminal prompt" \
-		|| die "failed to set BMC password"
+	if ipmi user set password "$UIDX"; then
+		ok "user $UIDX password set through the terminal prompt"
+	else
+		die "failed to set BMC password"
+	fi
 	ipmi channel setaccess 1 "$UIDX" callin=on ipmi=on link=on privilege=4
 	ok "channel 1 access granted to user $UIDX"
 
@@ -127,9 +130,11 @@ restore() {
 				warn "NIC switch refused by BMC - set via F2 iDRAC Settings"
 			fi ;;
 		dedicated)
-			ipmi delloem lan set dedicated 2>/dev/null \
-				&& ok "NIC selection: dedicated" \
-				|| warn "delloem lan set dedicated failed" ;;
+			if ipmi delloem lan set dedicated 2>/dev/null; then
+				ok "NIC selection: dedicated"
+			else
+				warn "delloem lan set dedicated failed"
+			fi ;;
 		*)
 			warn "IDRAC_NIC=$IDRAC_NIC not shared/dedicated - skipping" ;;
 	esac

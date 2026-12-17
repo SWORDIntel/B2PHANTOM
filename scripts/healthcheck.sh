@@ -133,7 +133,7 @@ fi
 
 if command -v curl >/dev/null 2>&1 && [[ -n "${IDRAC_PASS:-}" ]]; then
 	idrac_pin          # broken configured trust must fail outside a subshell
-	if [[ -n "${IDRAC_TLS_CACERT:-}" && ! -r "$IDRAC_TLS_CACERT" ]]; then
+	if [[ -n "${IDRAC_TLS_CACERT:-}" ]] && [[ ! -f "$IDRAC_TLS_CACERT" || ! -r "$IDRAC_TLS_CACERT" ]]; then
 		die "IDRAC_TLS_CACERT=$IDRAC_TLS_CACERT is not readable"
 	fi
 	rc=0

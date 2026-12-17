@@ -7,9 +7,9 @@ TLS: the caller's explicit CLI or environment policy is preserved. With no
 policy selected, an existing config/pins/<host>.pin is used; otherwise the
 client keeps its default certificate verification.
 """
+import os
 import subprocess
 import sys
-import os
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PIN_DIR = os.path.join(HERE, "..", "config", "pins")
@@ -33,7 +33,7 @@ def tls_args(argv):
     if any(os.environ.get(key, "").strip()
            for key in ("IDRAC_TLS_PIN", "IDRAC_TLS_CACERT")):
         return []
-    if os.environ.get("IDRAC_TLS_INSECURE", "").lower() in ("1", "yes", "true", "on"):
+    if os.environ.get("IDRAC_TLS_INSECURE", "").strip().lower() in ("1", "yes", "true", "on"):
         return []
     host = host_arg(argv)
     # Only a host name can select the conventional file, never a path.

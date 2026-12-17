@@ -24,7 +24,7 @@ mark() { printf '%s=%s\n' "$1" "$2" >>"$STATE"; }
 get()  { grep "^$1=" "$STATE" 2>/dev/null | tail -1 | cut -d= -f2- || true; }
 is()   { [[ "$(get "$1")" == "done" ]]; }
 
-mark_done() { mark "$1" done; }
+mark_done() { mark "$1" "done"; }
 mark_pend() { sed -i "/^$1=/d" "$STATE" 2>/dev/null || true; }
 
 step_icon() { is "$1" && printf 'X' || printf ' '; }
@@ -60,7 +60,7 @@ status_text() {
 		"$ROOT/scripts/import-license.py" --host "${IDRAC_HOST:-169.254.0.1}" \
 		--user "${IDRAC_USER:-root}" \
 		--license "$LICENSE_XML" --tag "$(desired_tag)" \
-		--check-only || true; } \
+		--check-only </dev/null || true; } \
 		| grep -o 'iDRAC service tag : .*' || echo 'iDRAC service tag : ?')"
 	unit="$(systemctl --user is-enabled idrac7-postboot.service 2>/dev/null || echo 'not armed')"
 	printf 'NVRAM tag    : %s\n%s\npostboot job : %s\n' "$nvram" "$sku" "$unit"

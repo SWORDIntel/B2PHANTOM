@@ -176,6 +176,10 @@ static int load_lib(void)
                 fprintf(stderr, "hint: run scripts/build.sh first\n");
                 return 2;
         }
+        if (!S_ISREG(st.st_mode)) {
+                fprintf(stderr, "error: %s is not a regular file\n", g_libpath);
+                return 2;
+        }
 
         dlerror();
         g_handle = dlopen(g_libpath, RTLD_NOW | RTLD_LOCAL);
@@ -217,7 +221,10 @@ static int load_lib(void)
 
 static int valid_tag(const char *t)
 {
-        size_t n = strlen(t), i;
+        size_t n, i;
+        if (!t)
+                return 0;
+        n = strlen(t);
         if (n == 0 || n > MAX_TAG_LEN)
                 return 0;
         for (i = 0; i < n; i++)
@@ -228,6 +235,10 @@ static int valid_tag(const char *t)
 
 static char *get_tag(void)
 {
+        if (!g_get_tag) {
+                fprintf(stderr, "error: service tag getter is not loaded\n");
+                return NULL;
+        }
         char *tag = g_get_tag();
         if (!tag) {
                 if (geteuid() != 0)
@@ -309,7 +320,12 @@ static int cmd_set(const char *newtag)
 {
         char *before, *after;
         int rc;
+        set_tag_fn set_fn = g_set_tag;
 
+        if (!set_fn) {
+                fprintf(stderr, "error: service tag setter is not loaded\n");
+                return 2;
+        }
         if (!valid_tag(newtag)) {
                 fprintf(stderr,
                         "error: \"%s\" is not a valid tag "
@@ -324,7 +340,7 @@ static int cmd_set(const char *newtag)
                         g_free(before);
         }
 
-        rc = g_set_tag(newtag, NULL, NULL);
+        rc = set_fn(newtag, NULL, NULL);
         if (rc != 0) {
                 fprintf(stderr,
                         "error: firmware rejected the write (rc=%d)\n", rc);
@@ -360,6 +376,10 @@ static int cmd_set(const char *newtag)
 
 int main(int argc, char **argv)
 {
+        if (argc < 1 || !argv || !argv[0]) {
+                usage(stderr, "svctag");
+                return 1;
+        }
         struct arguments args = { NULL, NULL };
         int rc;
 

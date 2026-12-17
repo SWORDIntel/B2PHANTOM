@@ -1,13 +1,13 @@
 """Offline shell regressions. Hardware, curl and service commands use inert stubs."""
 import json
 import os
-from pathlib import Path
 import re
 import shlex
 import shutil
 import subprocess
 import tempfile
 import unittest
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 NS = "http://www.dell.com/2011/12G/licensing"
@@ -73,6 +73,7 @@ class ShellTests(unittest.TestCase):
         return subprocess.run(
             ["bash", "-c", code], cwd=self.work, env=env or self.env,
             input=input, capture_output=True, text=True, timeout=15,
+            check=False,
         )
 
     def source(self, code):
@@ -338,28 +339,110 @@ idrac_curl() {{ printf 200; return {rc}; }}
         self.assertIn('"IDRAC7_CONF=', text)
         self.assertTrue(any(args[1:] == ["enable-linger", "audituser"] for args in self.calls()))
         if shutil.which("systemd-analyze"):
-            checked = subprocess.run(["systemd-analyze", "verify", str(unit)], capture_output=True, text=True, timeout=15)
+            checked = subprocess.run(
+                ["systemd-analyze", "verify", str(unit)],
+                capture_output=True, text=True, timeout=15, check=False,
+            )
             self.assertEqual(checked.returncode, 0, checked.stderr)
 
     def test_terminal_wrapper_preserves_display_and_selects_installed_terminal(self):
         self.copy("scripts/postboot-terminal.sh")
         self.recorder("postboot-check.sh", directory=self.work / "scripts")
+        isolated_bin = self.work / "isolated-bin"
+        isolated_bin.mkdir()
+        for tool in ("bash", "dirname", "env"):
+            tool_path = shutil.which(tool)
+            if tool_path:
+                (isolated_bin / tool).symlink_to(tool_path)
         for name in ("konsole", "xterm"):
-            path = self.recorder(name)
-            path.write_text(path.read_text().replace("print('')", "print(json.dumps([os.environ.get('DISPLAY'), os.environ.get('WAYLAND_DISPLAY')]))"))
-        env = self.env | {"DISPLAY": ":9.0", "WAYLAND_DISPLAY": "wayland-5"}
+            path = self.recorder(name, directory=isolated_bin)
+            path.write_text(path.read_text().replace(
+                "print('')",
+                "print(json.dumps([os.environ.get('DISPLAY'), os.environ.get('WAYLAND_DISPLAY')]))",
+            ))
+        base_env = self.env | {"PATH": str(isolated_bin)}
+        env = base_env | {"DISPLAY": ":9.0", "WAYLAND_DISPLAY": "wayland-5"}
         result = self.run_bash("scripts/postboot-terminal.sh", env=env)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(Path(self.calls()[0][0]).name, "konsole")
         self.assertEqual(json.loads(result.stdout), [":9.0", "wayland-5"])
-        (self.work / "bin/konsole").unlink()
+        (isolated_bin / "konsole").unlink()
         result = self.run_bash("scripts/postboot-terminal.sh", env=env)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(Path(self.calls()[1][0]).name, "xterm")
         self.assertEqual(json.loads(result.stdout), [":9.0", "wayland-5"])
-        result = self.run_bash("scripts/postboot-terminal.sh")
+        result = self.run_bash("scripts/postboot-terminal.sh", env=base_env | {"WAYLAND_DISPLAY": "wayland-5"})
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(Path(self.calls()[2][0]).name, "postboot-check.sh")
+        result = self.run_bash("scripts/postboot-terminal.sh", env=base_env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(Path(self.calls()[3][0]).name, "postboot-check.sh")
+
+    def test_idrac_pin_rejects_multiline_empty_invalid_and_directory_pin_files(self):
+        pin_dir = self.work / "pin-dir"
+        pin_dir.mkdir()
+        multi = self.work / "multi.pin"
+        multi.write_text("# comment\nsha256//aaaa\nsha256//bbbb\n")
+        empty = self.work / "empty.pin"
+        empty.write_text("# only comments\n\n")
+        invalid = self.work / "invalid.pin"
+        invalid.write_text("sha256//aaaa trailing\n")
+        for path in (pin_dir, multi, empty, invalid):
+            with self.subTest(path=path):
+                self.config(f'IDRAC_TLS_PIN="{path}"\n')
+                result = self.source("load_config\nidrac_pin")
+                self.assertNotEqual(result.returncode, 0)
+        valid = self.work / "valid.pin"
+        valid.write_text("# comment\r\n  sha256//validpin123  \r\n")
+        self.config(f'IDRAC_TLS_PIN="{valid}"\n')
+        result = self.source('load_config\nidrac_pin\nprintf "%s\\n" "$IDRAC_PIN_VALUE"')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "sha256//validpin123")
+
+    def test_reset_playbook_preflight_tolerates_empty_lan_print_output(self):
+        self.copy("scripts/reset-playbook.sh")
+        self.stub("id", "echo 0")
+        ipmi = self.work / "bin/configured-ipmitool"
+        ipmi.write_text(
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            "if [[ \"$*\" == *\"mc info\"* ]]; then echo 'Firmware Revision : 2.65'; exit 0; fi\n"
+            "if [[ \"$*\" == *\"lan set 1\"* ]]; then echo 'usage: lan set <channel> <ipsrc>'; exit 1; fi\n"
+            "if [[ \"$*\" == *\"delloem lan get\"* ]]; then echo 'dedicated'; exit 0; fi\n"
+            "exit 0\n"
+        )
+        ipmi.chmod(0o755)
+        self.config("IPMITOOL=" + shlex.quote(str(ipmi)) + "\n")
+        result = self.run_bash("scripts/reset-playbook.sh preflight")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Preflight passed", result.stdout)
+
+    def test_postboot_daemon_reload_failure_after_disable_still_succeeds(self):
+        unit = self.prepare_postboot(0)
+        self.stub(
+            "systemctl",
+            'if [[ "$*" == *"daemon-reload"* ]]; then exit 1; fi\nexit 0\n',
+        )
+        result = self.run_bash("scripts/postboot-check.sh --as-service")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(unit.exists())
+        logs = list((self.work / "logs").glob("postboot-*.log"))
+        self.assertIn("daemon-reload failed", logs[0].read_text())
+
+    def test_setup_onboot_refuses_symlink_unit_file(self):
+        self.copy("scripts/setup-onboot.sh")
+        self.stub("postboot-check.sh", "exit 0", self.work / "scripts")
+        self.stub("import-license.py", "exit 0", self.work / "scripts")
+        self.recorder("systemctl")
+        unit_dir = self.work / "home/.config/systemd/user"
+        unit_dir.mkdir(parents=True)
+        target = self.work / "outside-unit"
+        target.write_text("keep")
+        (unit_dir / "idrac7-postboot.service").symlink_to(target)
+        result = self.run_bash("scripts/setup-onboot.sh")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("must not be a symlink", result.stderr)
+        self.assertEqual(target.read_text(), "keep")
 
 
 if __name__ == "__main__":

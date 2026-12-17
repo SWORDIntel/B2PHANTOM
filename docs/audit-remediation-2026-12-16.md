@@ -104,13 +104,17 @@ vendor package was downloaded, extracted or loaded during this change set.
 
 ## Validation
 
-Executed on Python 3.12.16 and GCC 14.2.0:
+Executed on Python 3.13.5, GCC 16.1.0, Clang 19.1.7, ShellCheck 0.10.0,
+Ruff, and systemd 257 (Debian GNU/Linux 13):
 
 | Check | Result |
 | --- | --- |
-| Combined offline regression suite | 61 tests passed: 26 Python, 21 shell and 14 native/build |
+| Combined offline regression suite | 67 tests passed: 26 Python, 25 shell and 16 native/build |
 | Bash syntax | All 9 Bash files passed individual checks |
-| Native compilation and GCC analyzer | Passed with C11, strict warnings and `-Werror`; no diagnostics |
+| ShellCheck (`shellcheck -x -P scripts`) | Passed with zero warnings across `setup.sh` and `scripts/*.sh` |
+| Native compilation and GCC analyzer | Passed with C11, strict warnings, `-Werror` and `-fanalyzer`; no diagnostics |
+| Clang static analyzer and sanitizers | Passed `--analyze` and `-fsanitize=address,undefined` with no diagnostics; GCC ASan/UBSan runtime test passed |
+| Python linting (`ruff check`) | Passed across `scripts/*.py` and `tests/*.py` |
 | Generated user unit | Passed `systemd-analyze verify` using an inert fixture |
 | Whitespace/error check | `git diff --check` passed |
 
@@ -120,40 +124,67 @@ BMC:
 ```bash
 python3 -m unittest discover -s tests -v
 for b2p_script in setup.sh scripts/*.sh; do bash -n "$b2p_script" || exit; done
+shellcheck -x -P scripts setup.sh scripts/*.sh
 gcc -std=c11 -O2 -Wall -Wextra -Wpedantic -Wstrict-aliasing=2 -Werror -fanalyzer -c src/svctag.c -o /dev/null
+clang -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror --analyze src/svctag.c -o /dev/null
+ruff check scripts/*.py tests/*.py
 git diff --check
 ```
 
-An independent source review also checked the changed callers and examples.
-It identified and resolved special-file blocking in export verification,
-the wrapper's misleading readback-failure message, and first-contact trust
-wording before publication. Export verification now rejects non-regular
-files using a nonblocking open and a check of the opened descriptor before
-reading; regressions cover FIFOs, symlinks to them and descriptor cleanup.
+An independent qualification review also checked all changed files and
+resolved additional defects before merge:
+
+- Isolated `PATH` in `test_terminal_wrapper_preserves_display_and_selects_installed_terminal`
+  so host-installed `konsole` does not shadow stubs, and added coverage for
+  Wayland-only headless fallback.
+- Added null function-pointer guards, `argc`/`argv[0]` validation, `valid_tag`
+  null guard, and `S_ISREG` regular-file verification for `--lib` in
+  `src/svctag.c`, resolving Clang Static Analyzer diagnostics and rejecting
+  directories or FIFOs before `dlopen`.
+- Aligned `scripts/common.sh:idrac_pin` and `IDRAC_TLS_CACERT` checks with
+  `scripts/idrac7-wsman.py` to require regular readable files and exactly one
+  valid `sha256//` pin line without trailing tokens.
+- Fixed `scripts/reset-playbook.sh preflight` so empty `ipmi lan print 1`
+  matches do not abort under `pipefail`, and resolved ShellCheck diagnostics
+  across `setup.sh` and `scripts/*.sh`.
+- Guarded `scripts/postboot-check.sh` against post-disable `daemon-reload`
+  errors turning a completed import into a failure exit, blocked symlink unit
+  targets in `scripts/setup-onboot.sh`, and redirected `setup.sh` status probe
+  stdin from `/dev/null`.
+- Rejected leading-dash hostnames in `scripts/idrac7-wsman.py:normalize_host`,
+  classified curl `rc=83` (SSL issuer check failed) as non-retryable exit `3`,
+  and stripped whitespace on `IDRAC_TLS_INSECURE` in `scripts/import-license.py`.
 
 The shell syntax loop checks every script individually. The unittest suite
 uses standard-library Python,
 temporary directories and inert command substitutes. Native CLI tests run
-only inputs that terminate before library loading, or use an absent library
-as a positive parsing control. The build smoke test uses an inert argument
-recorder. No test calls an actual vendor setter.
+only inputs that terminate before library loading, or use an absent/non-regular
+library path as a control, plus an ASan/UBSan-instrumented native binary
+test. The build smoke test uses an inert argument recorder. No test calls an
+actual vendor setter.
 
 The shell tests cover successful and failed backup creation, propagation
-inside Bash conditionals, TLS gate failures, visible setup errors, local
-recovery selection, password-argument exclusion, headless unit generation,
-terminal fallback, retry limits and success/failure cleanup. The Python
-tests cover secure defaults and configured trust, pin-file handling,
+inside Bash conditionals, TLS gate failures, strict pin-file parsing, visible
+setup errors, local recovery selection and preflight tolerance,
+password-argument exclusion, headless unit generation, symlink unit refusal,
+terminal fallback, retry limits and success/failure cleanup. The Python tests
+cover secure defaults and configured trust, pin-file handling,
 namespace-aware license input, bounded XML parsing, request serialization,
-export rejection/acceptance and predictable statuses. The native/build
-tests cover strict input rejection, compiler diagnostics, manifest
+export rejection/acceptance, hostname validation and predictable statuses.
+The native/build tests cover strict input rejection, non-regular `--lib`
+rejection, ASan/UBSan offline execution, compiler diagnostics, manifest
 validation, integrity checks before extraction and correct tool-check
 status.
 
 Hardware writes and readback, a real controller reset, the interactive
 password exchange with the installed ipmitool, boot/login activation,
 real RPM compatibility and firmware responses remain untested in this
-environment. ShellCheck and Clang were unavailable. Historical hardware
-observations remain identified as earlier reports in the documentation.
+environment. Publisher provenance for the vendor RPMs could not be established:
+`https://linux.dell.com/repo/...` timed out on HTTPS probes, and cached 2013
+RPM `V3 DSA/SHA1` signatures lack a trusted key (`NOKEY`) and are rejected
+by Debian 13 crypto policy; the fail-closed SHA-256 manifest gate remains
+enforced. Historical hardware observations remain identified as earlier
+reports in the documentation.
 
 ## Operational follow-up
 
